@@ -196,30 +196,59 @@ public class TrayContext : ApplicationContext
     void DoHide()
     {
         SyncCheckedProcesses();
-        // 窗口模式：隐藏勾选的目标窗口（Chrome 多开可只藏其一）；进程模式：按清单 HideAll
-        var winTargets = (home != null && !home.IsDisposed) ? home.CollectWindowTargets() : null;
-        System.Threading.Tasks.Task.Factory.StartNew(() =>
+        // 窗口模式：只隐藏勾选的目标窗口（Chrome 多开可只藏其一），绝不回退进程清单——
+        // 否则主页关闭/未勾选时会按进程清单隐藏，还弹误导性的"未找到目标进程"提示
+        if (cfg.ListMode == "window")
         {
+            var winTargets = (home != null && !home.IsDisposed) ? home.CollectWindowTargets() : null;
+            if (winTargets == null || winTargets.Count == 0)
+            {
+                Program.LogRun("隐藏（窗口模式）：无可执行目标（主页已关闭或未勾选窗口）");
+                ShowTip("窗口模式：请先打开主页勾选要隐藏的窗口", false);
+                return;
+            }
+            System.Threading.Tasks.Task.Factory.StartNew(() =>
+            {
                 try
                 {
-                    int n;
-                    if (winTargets != null && winTargets.Count > 0)
+                    int n = 0, stale = 0;
+                    var dead = new List<long>();
+                    foreach (IntPtr h in winTargets)
                     {
-                        n = 0;
-                        foreach (IntPtr h in winTargets) n += engine.HideWindow(h);
-                        Program.LogRun("隐藏（窗口模式）：目标 " + winTargets.Count + " 个窗口，成功 " + n);
+                        // 勾选来自上次扫描的快照：窗口可能已被关闭/重建（句柄失效），跳过并计数
+                        if (!Win32.IsWindow(h)) { stale++; dead.Add(h.ToInt64()); continue; }
+                        n += engine.HideWindow(h);
                     }
-                    else
+                    Program.LogRun("隐藏（窗口模式）：目标 " + winTargets.Count + " 个窗口，成功 " + n
+                        + (stale > 0 ? "，失效 " + stale + " 个（窗口已关闭，列表未刷新）" : ""));
+                    if (stale > 0 && home != null && !home.IsDisposed)
+                        home.BeginInvoke((Action)(() => home.ForgetWindowTargets(dead)));
+                    if (n == 0 && stale == winTargets.Count)
+                        ShowTip("勾选的窗口已关闭或失效，请刷新列表后重新勾选", false);
+                    else if (n == 0 && engine.HiddenCount == 0)
                     {
-                        n = engine.HideAll();
-                        Program.LogRun("隐藏（进程模式）：清单 " + cfg.Processes.Count + " 个软件，成功 " + n);
+                        Program.LogRun("隐藏结果：目标窗口当前均不可见（可能已退出或被其他程序隐藏）");
+                        ShowTip("目标窗口当前不可见，未能隐藏", false);
                     }
-                    if (n == 0 && engine.HiddenCount == 0)
-                    {
-                        Program.LogRun("隐藏结果：未找到目标进程的可见窗口");
-                        ShowTip("未找到目标进程的可见窗口", false);
-                    }
+                    RefreshWindowListUi();
                 }
+                catch (Exception ex) { Program.LogUiError(ex); }
+            });
+            return;
+        }
+        // 进程模式：按清单 HideAll
+        System.Threading.Tasks.Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                int n = engine.HideAll();
+                Program.LogRun("隐藏（进程模式）：清单 " + cfg.Processes.Count + " 个软件，成功 " + n);
+                if (n == 0 && engine.HiddenCount == 0)
+                {
+                    Program.LogRun("隐藏结果：未找到目标进程的可见窗口");
+                    ShowTip("未找到目标进程的可见窗口", false);
+                }
+            }
             catch (Exception ex) { Program.LogUiError(ex); }
         });
     }
@@ -229,9 +258,30 @@ public class TrayContext : ApplicationContext
         SyncCheckedProcesses();
         System.Threading.Tasks.Task.Factory.StartNew(() =>
         {
-            try { engine.RestoreAll(); }
+            try
+            {
+                engine.RestoreAll();
+                Program.LogRun("还原：全部窗口已还原");
+                if (cfg.ListMode == "window" && home != null && !home.IsDisposed)
+                {
+                    // 全部还原后清空勾选目标（旧句柄/已还原窗口不再作为下次隐藏目标），并刷新列表
+                    home.BeginInvoke((Action)(() => home.ForgetAllWindowTargets()));
+                    RefreshWindowListUi();
+                }
+            }
             catch (Exception ex) { Program.LogUiError(ex); }
         });
+    }
+
+    // 窗口模式动作后刷新列表（UI 线程）：已隐藏窗口保持勾选、已关闭的失效行消失
+    void RefreshWindowListUi()
+    {
+        try
+        {
+            if (home == null || home.IsDisposed) return;
+            home.BeginInvoke((Action)(() => home.RefreshWindowList()));
+        }
+        catch { }
     }
 
     void DoScale()

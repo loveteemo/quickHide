@@ -134,6 +134,19 @@ namespace quickHide
             return list;
         }
 
+        // 清掉失效的勾选目标（窗口已关闭/重建，句柄不再有效）
+        public void RemoveWindowTargets(List<long> keys)
+        {
+            if (keys == null) return;
+            foreach (long k in keys) windowTargets.Remove(k);
+        }
+
+        // 全部还原后清空所有勾选目标（防旧句柄把已还原的窗口再次藏起来）
+        public void ClearWindowTargets()
+        {
+            windowTargets.Clear();
+        }
+
         Label MkLabel(string text, int x, int y)
         {
             return new Label { Text = text, AutoSize = true, ForeColor = Theme.FgDim, Location = new Point(x, y + 4) };

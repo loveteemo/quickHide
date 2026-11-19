@@ -99,6 +99,20 @@ namespace quickHide
             return processPanel.GetCheckedWindowHandles();
         }
 
+        // 窗口模式动作后的列表刷新与失效目标清理（TrayContext 经 BeginInvoke 在 UI 线程调用）
+        internal void RefreshWindowList()
+        {
+            processPanel.ReloadView();
+        }
 
+        internal void ForgetWindowTargets(List<long> deadKeys)
+        {
+            processPanel.RemoveWindowTargets(deadKeys);
+        }
+
+        internal void ForgetAllWindowTargets()
+        {
+            processPanel.ClearWindowTargets();
+        }
     }
 }
