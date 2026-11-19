@@ -59,7 +59,7 @@ public class TrayContext : ApplicationContext
             string msg = isHide
                 ? string.Format("已隐藏 {0} 个窗口（{1}）", count, string.Join(", ", cfg.Processes))
                 : string.Format("已还原 {0} 个窗口", count);
-            ShowTip(msg, isHide);
+            ShowActionTip(msg);
             UpdateMenuState();
         };
 
@@ -231,7 +231,7 @@ public class TrayContext : ApplicationContext
     {
         SyncCheckedProcesses();
         int n = engine.ApplyConfiguredScales();
-        if (n > 0) ShowTip(string.Format("已缩放 {0} 个窗口", n), false);
+        if (n > 0) ShowActionTip(string.Format("已缩放 {0} 个窗口", n));
         else if (cfg.Scale.Count == 0) ShowTip("还没有配置缩放比例（双击进程行设置）", false);
         else ShowTip("没有找到可缩放的可见窗口", false);
     }
@@ -260,6 +260,14 @@ public class TrayContext : ApplicationContext
     internal void SyncCfgMTime()
     {
         try { cfgMTime = File.GetLastWriteTimeUtc(cfg.Path); } catch { }
+    }
+
+    // 成功确认类提示（已隐藏/已还原/已缩放/配置重载/热键已生效）：受“操作成功后弹窗提醒”开关控制；
+    // 失败/引导类提示（未找到窗口、未配置缩放等）不走这里，始终弹
+    void ShowActionTip(string text)
+    {
+        if (!cfg.RemindOnRebind) return;
+        ShowTip(text, false);
     }
 
     internal void ShowTip(string text, bool info)
@@ -361,7 +369,7 @@ public class TrayContext : ApplicationContext
             if (prevActive.TryGetValue(HOTKEY_ID_SCALE, out before) && before != cfg.ScaleHotkey) { ids.Add(HOTKEY_ID_SCALE); texts.Add("缩放 " + cfg.ScaleHotkey); }
             if (ids.Count > 0)
             {
-                if (cfg.RemindOnRebind) ShowTip("热键已生效：" + string.Join("，", texts.ToArray()), false);
+                ShowActionTip("热键已生效：" + string.Join("，", texts.ToArray()));
                 // 提醒关闭时设置页在热键框后显示“设置完成”（面板未打开则静默）
                 if (HotkeysRebound != null) HotkeysRebound(ids.ToArray());
             }
@@ -495,7 +503,7 @@ public class TrayContext : ApplicationContext
         }
         if (prevHideTaskbar != cfg.HideTaskbarWhenScaled)
             engine.ApplyTaskbarOption();
-        if (hotkeysOk && tip != null) ShowTip(tip, false); // 失败提示已单独弹窗
+        if (hotkeysOk && tip != null) ShowActionTip(tip); // 失败提示已单独弹窗；重载提示受提醒开关控制
         UpdateMenuState();
         return hotkeysOk;
     }

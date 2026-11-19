@@ -15,7 +15,7 @@ namespace quickHide
 {
 static class Program
 {
-    public const string Version = "0.1.38";
+    public const string Version = "0.1.39";
     public const string ApiBase = "https://loveteemo.com";
     // 反馈入口：跳到软件发布详情页
     public const string FeedbackUrl = "https://loveteemo.com/software/QuickHide";
@@ -111,6 +111,7 @@ static class Program
     }
 
     internal static string latestSha; // 最近一次检查更新拿到的官方安装包 SHA256
+    internal static string latestFileUrl; // 最近一次检查更新拿到的安装包下载地址
 
     // 拉取发布服务上的最新版本；失败返回 null（error 为失败原因）
     internal static string FetchLatestVersion(out string date, out string notes, out string error)
@@ -119,6 +120,7 @@ static class Program
         notes = null;
         error = null;
         latestSha = null;
+        latestFileUrl = null;
         try
         {
             System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
@@ -137,6 +139,7 @@ static class Program
                         date = Convert.ToString(data["create_time"]);
                         notes = Convert.ToString(data["release_notes"]);
                         latestSha = Convert.ToString(data.ContainsKey("sha256") ? data["sha256"] : "");
+                        latestFileUrl = Convert.ToString(data.ContainsKey("file_url") ? data["file_url"] : "");
                         return Convert.ToString(data["version"]);
                     }
                 }

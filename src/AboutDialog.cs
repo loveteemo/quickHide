@@ -16,6 +16,10 @@ namespace quickHide
     class AboutDialog : Form
     {
         readonly Label lblUpdate;
+        readonly Button btnCheck, btnOpenPage;
+        System.Net.WebClient dlClient;
+        string pendingVer; // 有更新时 = 新版本号，此时“检查更新”按钮变身为“下载”
+        bool downloading;
 
         public AboutDialog(TrayContext owner)
         {
@@ -152,14 +156,18 @@ namespace quickHide
             };
             var btnClose = Theme.MakeButton("关闭", false);
             btnClose.Click += (s, e) => Close();
-            var btnOpenPage = Theme.MakeButton("打开发布页", false);
+            btnOpenPage = Theme.MakeButton("打开发布页", false);
             btnOpenPage.Visible = false;
             btnOpenPage.Click += (s, e) =>
             {
                 try { Process.Start(Program.ReleasePageUrl); } catch { }
             };
-            var btnCheck = Theme.MakeButton("检查更新", false);
-            btnCheck.Click += (s, e) => CheckUpdate(btnCheck, btnOpenPage, owner);
+            btnCheck = Theme.MakeButton("检查更新", false);
+            btnCheck.Click += (s, e) =>
+            {
+                if (pendingVer != null && !downloading) StartDownload();
+                else CheckUpdate();
+            };
             var btnFeedback = Theme.MakeButton("反馈", false);
             btnFeedback.Click += (s, e) =>
             {
@@ -222,8 +230,8 @@ namespace quickHide
             catch { return "（无法计算）"; }
         }
 
-        // 检查更新（异步，不阻塞界面）
-        void CheckUpdate(Button btnCheck, Button btnOpenPage, TrayContext owner)
+        // 检查更新（异步，不阻塞界面）；有新版本时“检查更新”按钮变身为“下载”
+        void CheckUpdate()
         {
             btnCheck.Enabled = false;
             btnCheck.Text = "检查中...";
@@ -241,10 +249,12 @@ namespace quickHide
                 {
                     Invoke((Action)(() =>
                     {
-                        btnCheck.Enabled = true;
-                        btnCheck.Text = "检查更新";
+                        btnOpenPage.Visible = false;
                         if (latestVer == null)
                         {
+                            pendingVer = null;
+                            btnCheck.Enabled = true;
+                            btnCheck.Text = "检查更新";
                             lblUpdate.ForeColor = Theme.Warn;
                             lblUpdate.Text = failMsg ?? "后台暂无发布版本";
                             lblUpdate.Visible = true;
@@ -260,6 +270,9 @@ namespace quickHide
                             lblUpdate.Text = "发现新版本 v" + latestVer + "（" + latestDate + "）\r\n" + notesText + shaText;
                             lblUpdate.Visible = true;
                             btnOpenPage.Visible = true;
+                            pendingVer = latestVer;
+                            btnCheck.Enabled = true;
+                            btnCheck.Text = "下载 v" + latestVer; // 按钮变身：再点一次直接下载并启动
                             // 内容变多时把窗口撑高，避免文字被裁切（只增不减）
                             int need = lblUpdate.GetPreferredSize(new Size(lblUpdate.Width, 0)).Height + 12;
                             if (need > lblUpdate.Height)
@@ -267,6 +280,9 @@ namespace quickHide
                         }
                         else
                         {
+                            pendingVer = null;
+                            btnCheck.Enabled = true;
+                            btnCheck.Text = "检查更新";
                             lblUpdate.ForeColor = Theme.Ok;
                             string shaText = "";
                             if (officialSha.Length == 64)
@@ -278,12 +294,101 @@ namespace quickHide
                             }
                             lblUpdate.Text = "当前已是最新版本（v" + Program.Version + "）" + shaText;
                             lblUpdate.Visible = true;
-                            btnOpenPage.Visible = false;
                         }
                     }));
                 }
                 catch { }
             });
+        }
+
+        // 下载新版本安装包（到运行目录，新实例启动时自动接管旧实例）
+        void StartDownload()
+        {
+            string url = Program.latestFileUrl;
+            if (string.IsNullOrEmpty(url))
+            {
+                MessageBox.Show(this, "发布信息里没有下载地址，请从发布页手动下载。", "quickHide",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string dest = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "quickHide-" + pendingVer + ".exe");
+            downloading = true;
+            btnCheck.Enabled = false;
+            btnCheck.Text = "下载中 0%";
+            lblUpdate.ForeColor = Theme.FgDim;
+            lblUpdate.Text = "正在下载 v" + pendingVer + " ...";
+            lblUpdate.Visible = true;
+
+            try
+            {
+                System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+                dlClient = new System.Net.WebClient();
+                dlClient.DownloadProgressChanged += (s, e) =>
+                {
+                    try { Invoke((Action)(() => { btnCheck.Text = "下载中 " + e.ProgressPercentage + "%"; })); } catch { }
+                };
+                dlClient.DownloadFileCompleted += (s, e) =>
+                {
+                    try { Invoke((Action)(() => DownloadDone(dest))); } catch { }
+                };
+                dlClient.DownloadFileAsync(new Uri(url), dest);
+            }
+            catch (Exception ex)
+            {
+                downloading = false;
+                btnCheck.Enabled = true;
+                btnCheck.Text = "下载 v" + pendingVer;
+                MessageBox.Show(this, "下载失败：" + ex.Message, "quickHide",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        // 下载完成：校验官方 SHA256 → 自动启动新版本（新实例启动即结束旧实例）
+        void DownloadDone(string dest)
+        {
+            downloading = false;
+            string officialSha = (Program.latestSha ?? "").Trim().ToLowerInvariant();
+            bool shaOk = true;
+            if (officialSha.Length == 64 && Sha256OfFile(dest) != officialSha) shaOk = false;
+            if (!File.Exists(dest) || !shaOk)
+            {
+                try { File.Delete(dest); } catch { }
+                btnCheck.Enabled = true;
+                btnCheck.Text = "下载 v" + pendingVer;
+                lblUpdate.ForeColor = Theme.Warn;
+                lblUpdate.Text = "下载失败：安装包校验不通过（SHA256 不匹配），请重试或从发布页下载";
+                return;
+            }
+            lblUpdate.ForeColor = Theme.Ok;
+            lblUpdate.Text = "下载完成，正在启动新版本 v" + pendingVer + " ...";
+            btnCheck.Text = "启动新版本";
+            try
+            {
+                // UseShellExecute：requireAdministrator 安装包会走 UAC；新实例启动即接管（结束旧实例）
+                Process.Start(new ProcessStartInfo(dest) { UseShellExecute = true });
+                Close();
+            }
+            catch (Exception ex)
+            {
+                btnCheck.Enabled = true;
+                lblUpdate.ForeColor = Theme.Warn;
+                lblUpdate.Text = "自动启动未完成：" + ex.Message + "\r\n可手动运行下载好的 " + Path.GetFileName(dest);
+            }
+        }
+
+        static string Sha256OfFile(string path)
+        {
+            try
+            {
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                using (var fs = File.OpenRead(path))
+                {
+                    var sb = new StringBuilder();
+                    foreach (byte b in sha.ComputeHash(fs)) sb.Append(b.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
         }
 
 
@@ -293,10 +398,18 @@ namespace quickHide
             Win32.EnableDarkTitleBar(Handle);
         }
 
+        // 打开关于页即自动检查更新：有新版本时按钮直接变“下载”，不用再手动点
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             Win32.EnableDarkTitleBar(Handle);
+            CheckUpdate();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            base.OnFormClosed(e);
+            try { if (dlClient != null) dlClient.CancelAsync(); } catch { }
         }
     }
 
