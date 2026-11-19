@@ -53,12 +53,14 @@ public class TrayContext : ApplicationContext
             else if (id == HOTKEY_ID_SCALE) DoScale();
         };
         RegisterHotkeys();
+        Program.LogSessionStart(cfg); // 会话头（设备/系统/版本/配置）写运行日志
 
         engine.ActionDone += (count, isHide) =>
         {
             string msg = isHide
                 ? string.Format("已隐藏 {0} 个窗口（{1}）", count, string.Join(", ", cfg.Processes))
                 : string.Format("已还原 {0} 个窗口", count);
+            Program.LogRun((isHide ? "隐藏成功：" : "还原成功：") + count + " 个窗口");
             ShowActionTip(msg);
             UpdateMenuState();
         };
@@ -198,21 +200,26 @@ public class TrayContext : ApplicationContext
         var winTargets = (home != null && !home.IsDisposed) ? home.CollectWindowTargets() : null;
         System.Threading.Tasks.Task.Factory.StartNew(() =>
         {
-            try
-            {
-                int n;
-                if (winTargets != null && winTargets.Count > 0)
+                try
                 {
-                    n = 0;
-                    foreach (IntPtr h in winTargets) n += engine.HideWindow(h);
+                    int n;
+                    if (winTargets != null && winTargets.Count > 0)
+                    {
+                        n = 0;
+                        foreach (IntPtr h in winTargets) n += engine.HideWindow(h);
+                        Program.LogRun("隐藏（窗口模式）：目标 " + winTargets.Count + " 个窗口，成功 " + n);
+                    }
+                    else
+                    {
+                        n = engine.HideAll();
+                        Program.LogRun("隐藏（进程模式）：清单 " + cfg.Processes.Count + " 个软件，成功 " + n);
+                    }
+                    if (n == 0 && engine.HiddenCount == 0)
+                    {
+                        Program.LogRun("隐藏结果：未找到目标进程的可见窗口");
+                        ShowTip("未找到目标进程的可见窗口", false);
+                    }
                 }
-                else
-                {
-                    n = engine.HideAll();
-                }
-                if (n == 0 && engine.HiddenCount == 0)
-                    ShowTip("未找到目标进程的可见窗口", false);
-            }
             catch (Exception ex) { Program.LogUiError(ex); }
         });
     }
@@ -403,6 +410,7 @@ public class TrayContext : ApplicationContext
         if (Win32.RegisterHotKey(hotwin.Handle, id, mods | 0x4000u /*MOD_NOREPEAT*/, vk))
         {
             lock (activeHotkeys) activeHotkeys[id] = combo;
+            Program.LogRun("热键[" + slot + "] " + combo + " 注册成功");
             return true;
         }
         HotkeyFail(id, slot, combo, true, active, keepCfg, fails);
@@ -423,6 +431,7 @@ public class TrayContext : ApplicationContext
             }
         }
         if (!restored) lock (activeHotkeys) activeHotkeys.Remove(id);
+        Program.LogRun("热键[" + slot + "] " + combo + " 注册失败（" + (occupied ? "被其他程序占用" : "格式无效") + "）" + (restored ? "，已回退保留 " + prev : "，旧热键也未能恢复"));
 
         string msg;
         if (occupied)
@@ -623,6 +632,7 @@ public class TrayContext : ApplicationContext
 
     void ExitApp()
     {
+        Program.LogRun("退出程序（当前隐藏 " + engine.HiddenCount + " 个窗口，退出还原=" + (cfg.RestoreOnExit ? "开" : "关") + "）");
         if (cfg.RestoreOnExit && engine.HiddenCount > 0) engine.RestoreAll();
         engine.RestoreTaskbarButtons();
         watcher.Stop();

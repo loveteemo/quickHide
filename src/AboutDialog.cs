@@ -125,7 +125,7 @@ namespace quickHide
                 Margin = new Padding(2, 8, 0, 0),
             };
 
-            // ---- 作者（与博客/发布详情对齐）----
+            // ---- 作者 + 日志入口（反馈问题时附上 run.log）----
             var author = new Label
             {
                 Text = "作者：teemo",
@@ -133,6 +133,35 @@ namespace quickHide
                 ForeColor = Theme.FgDim,
                 Margin = new Padding(2, 4, 0, 0),
             };
+            var logLink = new LinkLabel
+            {
+                Text = "打开日志（反馈问题请附上 run.log）",
+                AutoSize = true,
+                LinkColor = Theme.Accent,
+                LinkBehavior = LinkBehavior.HoverUnderline,
+                Cursor = Cursors.Hand,
+                Margin = new Padding(16, 4, 0, 0),
+            };
+            logLink.LinkClicked += (s, e) =>
+            {
+                try
+                {
+                    if (!File.Exists(Program.RunLogPath)) Program.LogRun("（生成日志文件）");
+                    Process.Start("explorer.exe", "/select,\"" + Program.RunLogPath + "\"");
+                }
+                catch { }
+            };
+            var authorRow = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Margin = new Padding(0),
+                BackColor = Theme.Bg,
+            };
+            authorRow.Controls.Add(author);
+            authorRow.Controls.Add(logLink);
 
             // ---- 版本哈希（与发布页公布的 SHA256 比对校验，防冒牌包）----
             var hash = new Label
@@ -194,7 +223,7 @@ namespace quickHide
             root.Controls.Add(features, 0, 2);
             root.Controls.Add(lblUpdate, 0, 3);
             root.Controls.Add(note, 0, 4);
-            root.Controls.Add(author, 0, 5);
+            root.Controls.Add(authorRow, 0, 5);
             root.Controls.Add(hash, 0, 6);
             root.Controls.Add(btnRow, 0, 7);
 
@@ -205,7 +234,7 @@ namespace quickHide
                          + intro.PreferredSize.Height + 14
                          + features.PreferredSize.Height + 10
                          + note.PreferredSize.Height + 8
-                         + author.PreferredSize.Height + 4
+                         + authorRow.PreferredSize.Height + 4
                          + hash.PreferredSize.Height + 2
                          + 62 + 44; // 按钮区 + 上下 padding
             ClientSize = new Size(520, Math.Max(300, contentH));

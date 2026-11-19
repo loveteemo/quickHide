@@ -15,7 +15,7 @@ namespace quickHide
 {
 static class Program
 {
-    public const string Version = "0.1.39";
+    public const string Version = "0.1.40";
     public const string ApiBase = "https://loveteemo.com";
     // 反馈入口：跳到软件发布详情页
     public const string FeedbackUrl = "https://loveteemo.com/software/QuickHide";
@@ -108,6 +108,115 @@ static class Program
                 DateTime.Now + "  " + msg + "\r\n\r\n");
         }
         catch { }
+    }
+
+    // ---------- 运行日志（run.log）：用户反馈问题时附上，用于定位环境/操作/热键问题 ----------
+    internal static string RunLogPath { get { return Path.Combine(DataDir, "run.log"); } }
+
+    internal static void LogRun(string msg)
+    {
+        try
+        {
+            File.AppendAllText(RunLogPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + msg + "\r\n");
+        }
+        catch { }
+    }
+
+    // 启动会话头：设备型号 / 系统版本 / 程序版本 / 配置摘要
+    internal static void LogSessionStart(Config cfg)
+    {
+        try
+        {
+            string path = RunLogPath;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                {
+                    // 超 2MB 只保留最后 512KB，防止无限增长
+                    string all = File.ReadAllText(path);
+                    int cut = all.Length - 512 * 1024;
+                    if (cut > 0) File.WriteAllText(path, "（日志超限，旧内容已截断）\r\n" + all.Substring(cut));
+                }
+            }
+            catch { }
+            var sb = new StringBuilder();
+            sb.AppendLine();
+            sb.AppendLine("========== 启动 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ==========");
+            sb.AppendLine("程序版本：" + Version);
+            sb.AppendLine("系统版本：" + OsName() + "  " + Environment.OSVersion.VersionString + (Environment.Is64BitOperatingSystem ? "  64位" : "  32位"));
+            sb.AppendLine("设备型号：" + DeviceModel());
+            sb.AppendLine("CPU：" + CpuName());
+            sb.AppendLine("内存：" + RamGB() + " GB");
+            Rectangle vs = SystemInformation.VirtualScreen;
+            Size pm = SystemInformation.PrimaryMonitorSize;
+            sb.AppendLine("屏幕：" + pm.Width + "x" + pm.Height + "（虚拟桌面 " + vs.Width + "x" + vs.Height + "）");
+            sb.AppendLine("管理员权限：" + (IsElevated() ? "是" : "否"));
+            sb.AppendLine("隐藏清单：" + string.Join(",", cfg.Processes.ToArray()));
+            sb.AppendLine("热键：隐藏=" + cfg.HideHotkey + "  还原=" + cfg.ShowHotkey + "  缩放=" + cfg.ScaleHotkey + "  模式=" + cfg.ListMode);
+            sb.AppendLine("选项：静音=" + (cfg.MuteOnHide ? 1 : 0) + "  暂停=" + (cfg.SuspendOnHide ? 1 : 0) + "  提醒=" + (cfg.RemindOnRebind ? 1 : 0) + "  退出还原=" + (cfg.RestoreOnExit ? 1 : 0));
+            File.AppendAllText(path, sb.ToString());
+        }
+        catch { }
+    }
+
+    static string RegValue(string key, string name)
+    {
+        try
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(key))
+            {
+                object v = k == null ? null : k.GetValue(name);
+                return v == null ? "" : v.ToString().Trim();
+            }
+        }
+        catch { return ""; }
+    }
+
+    static string OsName()
+    {
+        string name = RegValue(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductName");
+        string disp = RegValue(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "DisplayVersion");
+        return (name + " " + disp).Trim();
+    }
+
+    // 设备型号：BIOS 里的厂商 + 产品名（台式机/笔记本主板都写这两个键）
+    static string DeviceModel()
+    {
+        string maker = RegValue(@"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer");
+        string product = RegValue(@"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName");
+        string s = (maker + " " + product).Trim();
+        return s.Length > 0 ? s + "（" + Environment.MachineName + "）" : Environment.MachineName;
+    }
+
+    static string CpuName()
+    {
+        string c = RegValue(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
+        return c.Length > 0 ? c : "未知";
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern bool GetPhysicallyInstalledSystemMemory(out ulong totalKb);
+
+    static string RamGB()
+    {
+        try
+        {
+            ulong kb;
+            if (GetPhysicallyInstalledSystemMemory(out kb) && kb > 0) return (kb / 1024 / 1024).ToString();
+        }
+        catch { }
+        return "?";
+    }
+
+    static bool IsElevated()
+    {
+        try
+        {
+            using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
     }
 
     internal static string latestSha; // 最近一次检查更新拿到的官方安装包 SHA256
