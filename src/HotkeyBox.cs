@@ -39,7 +39,7 @@ namespace quickHide
             BackColor = Theme.Panel;
             ForeColor = Theme.Fg;
             BorderStyle = BorderStyle.FixedSingle;
-            Width = 112;
+            Width = 112; // 实际宽度由使用方按布局设置（设置页用 140，避免长组合被截断）
             TextAlign = HorizontalAlignment.Center;
             Font = new Font("Microsoft YaHei UI", 9.5F);
             Cursor = Cursors.Hand;

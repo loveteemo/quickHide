@@ -32,8 +32,18 @@ public struct POINT { public int x, y; }
 [StructLayout(LayoutKind.Sequential)]
 public struct RECT { public int left, top, right, bottom; }
 
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+public struct MONITORINFO
+{
+    public int cbSize;
+    public RECT rcMonitor;
+    public RECT rcWork;
+    public uint dwFlags;
+}
+
 static class Win32
 {
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
     public const int SW_SHOWMAXIMIZED = 3;
@@ -53,9 +63,11 @@ static class Win32
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
 
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_ASYNCWINDOWPOS = 0x4000;
     [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT p);
     [DllImport("user32.dll")] public static extern bool SetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT p);
@@ -72,6 +84,17 @@ static class Win32
             DwmSetWindowAttribute(hwnd, 19, ref on, 4);
     }
 
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    static extern int SetWindowTheme(IntPtr hWnd, string subAppName, string subIdList);
+
+    // 深色滚动条：系统滚动条默认浅灰，出现在深色面板/列表里非常跳。
+    // Win10 1809+ 可用 DarkMode_Explorer 主题；旧系统调用失败时保持系统默认外观。
+    public static void EnableDarkScrollbars(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        try { SetWindowTheme(hwnd, "DarkMode_Explorer", null); } catch { }
+    }
+
     const int DWMWA_CLOAKED = 14;
 
     public static bool IsCloaked(IntPtr hwnd)
@@ -79,6 +102,88 @@ static class Win32
         int v;
         if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out v, 4) == 0 && v != 0) return true;
         return false;
+    }
+
+    // 用户能真正看到并操作的窗口：存在 + 可见 + 没最小化 + 没被 DWM 隐身。
+    // 缩放后用它做守卫，避免把窗口改成"看不见"的状态。
+    public static bool IsUsableWindow(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && IsWindow(hwnd) && IsWindowVisible(hwnd)
+            && !IsIconic(hwnd) && !IsCloaked(hwnd);
+    }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromRect(ref RECT lprc, uint flags);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    // 用探测矩形找到所在显示器的整屏与工作区（双屏还原用）
+    public static bool TryGetMonitorRect(RECT probe, out RECT monitor, out RECT work)
+    {
+        monitor = default(RECT);
+        work = default(RECT);
+        IntPtr h = MonitorFromRect(ref probe, MONITOR_DEFAULTTONEAREST);
+        if (h == IntPtr.Zero) return false;
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+        if (!GetMonitorInfo(h, ref mi)) return false;
+        monitor = mi.rcMonitor;
+        work = mi.rcWork;
+        return true;
+    }
+}
+
+// ---------- 进程路径 ----------
+
+// 带反作弊的受保护进程（如 DNF 的 TenProtect）会拒绝 PROCESS_QUERY_INFORMATION | VM_READ，
+// 于是 Process.MainModule 直接抛异常，常规写法拿不到 exe 路径 —— 列表里的"软件地址"、
+// 图标和友好名都会缺失。改用 PROCESS_QUERY_LIMITED_INFORMATION + QueryFullProcessImageName，
+// 这条通道对受保护进程通常是放行的（实测 DNF.exe 可以取到）。
+static class ProcessPath
+{
+    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder sb, ref uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+
+    // 取进程 exe 全路径；取不到返回 null（不抛异常，扫描线程可以放心调用）
+    public static string Get(uint pid)
+    {
+        if (pid == 0) return null;
+        // 1) 普通进程：MainModule 最快也最准
+        try
+        {
+            using (var p = Process.GetProcessById((int)pid))
+            {
+                var mm = p.MainModule;
+                if (mm != null && !string.IsNullOrEmpty(mm.FileName)) return mm.FileName;
+            }
+        }
+        catch { } // 受保护进程在这里失败，继续走下面的兜底
+
+        // 2) 受保护进程：limited 权限 + QueryFullProcessImageName
+        IntPtr h = IntPtr.Zero;
+        try
+        {
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return null;
+            var sb = new StringBuilder(1024);
+            uint size = (uint)sb.Capacity;
+            if (!QueryFullProcessImageName(h, 0, sb, ref size)) return null;
+            string path = sb.ToString();
+            return string.IsNullOrEmpty(path) ? null : path;
+        }
+        catch { return null; }
+        finally { if (h != IntPtr.Zero) CloseHandle(h); }
     }
 }
 

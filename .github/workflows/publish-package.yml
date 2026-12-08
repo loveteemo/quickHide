@@ -25,12 +25,29 @@ jobs:
           node-version: 20
           registry-url: https://npm.pkg.github.com
 
-      - name: 下载对应版本的 exe（来自 Release 资产）
+      - name: 下载并校验对应版本的 exe（来自 Release 资产）
+        env:
+          PKG_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -sL -o quickHide.exe \
-            "https://github.com/loveteemo/quickHide/releases/download/v${{ github.event.inputs.version }}/quickHide-${{ github.event.inputs.version }}.exe"
-          ls -la quickHide.exe
-          file quickHide.exe || true
+          set -euo pipefail
+          [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid version\n' >&2; exit 1; }
+          asset="quickHide-${PKG_VERSION}.exe"
+          curl --fail --silent --show-error --location --output quickHide.exe \
+            "https://github.com/loveteemo/quickHide/releases/download/v${PKG_VERSION}/${asset}"
+          test -s quickHide.exe
+          node -e '
+            const b = require("fs").readFileSync("quickHide.exe");
+            if (b.length < 64 || b.readUInt16LE(0) !== 0x5a4d) throw new Error("Invalid DOS header");
+            const pe = b.readUInt32LE(0x3c);
+            if (pe < 64 || pe + 24 > b.length || b.readUInt32LE(pe) !== 0x4550) throw new Error("Invalid PE header");
+          '
+          digest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${PKG_VERSION}" \
+            --jq ".assets[] | select(.name == \"${asset}\") | .digest // empty")
+          if [[ -n "$digest" ]]; then
+            [[ "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]] || { printf 'Invalid asset digest\n' >&2; exit 1; }
+            printf '%s  quickHide.exe\n' "${digest#sha256:}" | sha256sum --check --strict -
+          fi
 
       - name: 发布到 GitHub Packages
         working-directory: packages/npm

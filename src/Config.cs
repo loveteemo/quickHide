@@ -16,6 +16,9 @@ namespace quickHide
 public class Config
 {
     public List<string> Processes = new List<string>();
+    public List<string> ProcessKeywords = new List<string>();
+    public List<string> ProcessExclusions = new List<string>();
+    public string ProcessInputMode = "manual";
     public List<string> ExtraClasses = new List<string>();
     public string HideHotkey = "Ctrl+Alt+H";
     public string ShowHotkey = "Ctrl+Alt+J";
@@ -55,6 +58,9 @@ public class Config
             {
             case "targets":
                 if (key == "processes") c.Processes = NormalizeProcs(ParseList(val));
+                else if (key == "processkeywords") c.ProcessKeywords = NormalizeProcs(ParseList(val));
+                else if (key == "processexclusions") c.ProcessExclusions = NormalizeProcs(ParseList(val));
+                else if (key == "processinputmode") c.ProcessInputMode = val == "running" ? "running" : "manual";
                 else if (key == "extraclasses") c.ExtraClasses = ParseList(val);
                 break;
             case "processscale":
@@ -77,11 +83,13 @@ public class Config
                     else if (key == "showbackgroundprocs") c.ShowBackgroundProcs = val != "0";
                     else if (key == "suspendonhide") c.SuspendOnHide = val != "0";
                     else if (key == "listmode") c.ListMode = (val == "window") ? "window" : "process";
-                    else if (key == "remidonrebind") c.RemindOnRebind = val != "0";
+                    else if (key == "remindonrebind" || key == "remidonrebind") c.RemindOnRebind = val != "0";
                     break;
             }
         }
         if (c.WatchIntervalMs < 100) c.WatchIntervalMs = 100;
+        // 暂停与静音互斥：同时开时只保留暂停
+        if (c.SuspendOnHide) c.MuteOnHide = false;
         // 内置默认：始终自动附带 DNF 外置聊天窗口（无需在配置中单独列出）
         if (!c.ExtraClasses.Contains("dnf_wnd_chat")) c.ExtraClasses.Add("dnf_wnd_chat");
         return c;
@@ -96,7 +104,7 @@ public class Config
     // 统一进程名：小写、去掉 .exe 后缀（dnf.exe 与 dnf 视为同一进程，避免重复）
     public static string NormProc(string name)
     {
-        string s = name.Trim().ToLowerInvariant();
+        string s = (name ?? "").Trim().ToLowerInvariant();
         if (s.EndsWith(".exe")) s = s.Substring(0, s.Length - 4);
         return s;
     }
@@ -111,6 +119,28 @@ public class Config
         }
         return result;
     }
+    // 两种来源独立保留：下拉选择按全名，手动输入按进程名包含关键词匹配。
+    public bool MatchesProcess(string processName)
+    {
+        string name = NormProc(processName);
+        if (name.Length == 0) return false;
+        foreach (string excluded in ProcessExclusions)
+            if (name == NormProc(excluded)) return false;
+        foreach (string process in Processes)
+            if (name == NormProc(process)) return true;
+        return MatchesProcessKeyword(name);
+    }
+    public bool MatchesProcessKeyword(string processName)
+    {
+        string name = NormProc(processName);
+        if (name.Length == 0) return false;
+        foreach (string keyword in ProcessKeywords)
+        {
+            string term = NormProc(keyword);
+            if (term.Length > 0 && name.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
     // 设置页保存：把当前配置写回 ini（文件仍是唯一事实来源）
     public static void WriteCurrent(Config c, string path)
     {
@@ -120,6 +150,12 @@ public class Config
 "# 要一键隐藏的进程名，多个用逗号分隔（不区分大小写，可带可不带 .exe）\r\n" +
 "# 例如: DNF.exe, douyin.exe\r\n" +
 "Processes=" + string.Join(",", c.Processes.ToArray()) + "\r\n" +
+"# 手动录入的关键词：进程名包含任一关键词时默认勾选，不区分大小写\r\n" +
+"ProcessKeywords=" + string.Join(",", c.ProcessKeywords.ToArray()) + "\r\n" +
+"# 主列表手动取消勾选的完整进程名，优先于上述规则\r\n" +
+"ProcessExclusions=" + string.Join(",", c.ProcessExclusions.ToArray()) + "\r\n" +
+"# 添加方式：manual=手动模糊匹配，running=从运行进程选择\r\n" +
+"ProcessInputMode=" + (c.ProcessInputMode == "running" ? "running" : "manual") + "\r\n" +
 "# 额外按窗口类名隐藏的窗口（用于跨进程的特殊窗口，如 DNF 外置聊天窗口）\r\n" +
 "ExtraClasses=" + string.Join(",", c.ExtraClasses.ToArray()) + "\r\n" +
 "\r\n[Hotkeys]\r\n" +
@@ -158,6 +194,12 @@ public class Config
 # 要一键隐藏的进程名，多个用逗号分隔（不区分大小写，可带可不带 .exe）
 # 例如: DNF.exe, douyin.exe
 Processes=DNF.exe
+# 手动录入的关键词：进程名包含任一关键词时默认勾选，不区分大小写
+ProcessKeywords=
+# 主列表手动取消勾选的完整进程名，优先于上述规则
+ProcessExclusions=
+# 添加方式：manual=手动模糊匹配，running=从运行进程选择
+ProcessInputMode=manual
 # 额外按窗口类名隐藏的窗口（用于跨进程的特殊窗口，如 DNF 外置聊天窗口）
 ExtraClasses=DNF_WND_CHAT
 [Hotkeys]
@@ -177,8 +219,7 @@ HideTaskbarWhenScaled=0
 MuteOnHide=1
 # 进程列表同时显示后台/托盘进程（1=是 0=否）
 ShowBackgroundProcs=0
-# 列表粒度：process=按进程（默认）/ window=按窗口（可分别设置每个窗口）
-# 隐藏时暂停目标进程（声音视频全停，还原恢复；1=是 0=否，默认 0=静音模式）
+# 隐藏时暂停目标进程（声音视频全停，还原恢复；1=是 0=否，默认 0=静音模式；与 MuteOnHide 互斥）
 SuspendOnHide=0
 # 列表粒度：process=按进程（默认）/ window=按窗口（可分别设置每个窗口）
 ListMode=process

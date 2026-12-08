@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -19,17 +20,23 @@ public class TrayContext : ApplicationContext
 {
     internal readonly Config cfg;
     internal readonly HideEngine engine;
+    internal readonly WindowTargetSelection windowTargets = new WindowTargetSelection();
     readonly HotkeyWindow hotwin;
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer watcher;
     ToolStripMenuItem miHide, miShow, miAutorun;
     HomeForm home;
+    volatile bool exiting;
+    System.Threading.Tasks.Task actionTail;
+    int watcherQueued;
     // 热键槽位当前实际生效的组合（注册失败回退时用）
     readonly Dictionary<int, string> activeHotkeys = new Dictionary<int, string>();
     bool hotkeysSuspended; // 设置页录入热键期间挂起全部全局热键
     // 热键换绑成功后回调（参数=变化的槽位 id：1隐藏/2还原/3缩放）；设置页据此在框后显示“设置完成”
     internal Action<int[]> HotkeysRebound;
-    DateTime cfgMTime;
+    bool appliedHideTaskbarWhenScaled;
+    bool appliedShowBackgroundProcs;
+    string appliedListMode;
     string pendingUpdateVersion; // 气泡提示的版本号，点击气泡直接打开关于
 
     const int HOTKEY_ID_HIDE = 1;
@@ -40,7 +47,9 @@ public class TrayContext : ApplicationContext
     {
         this.cfg = cfg;
         this.engine = engine;
-        cfgMTime = cfg.MTime;
+        appliedHideTaskbarWhenScaled = cfg.HideTaskbarWhenScaled;
+        appliedShowBackgroundProcs = cfg.ShowBackgroundProcs;
+        appliedListMode = cfg.ListMode;
 
         hotwin = new HotkeyWindow();
         hotwin.Show();
@@ -58,7 +67,7 @@ public class TrayContext : ApplicationContext
         engine.ActionDone += (count, isHide) =>
         {
             string msg = isHide
-                ? string.Format("已隐藏 {0} 个窗口（{1}）", count, string.Join(", ", cfg.Processes))
+                ? string.Format("已隐藏 {0} 个窗口（{1}）", count, string.Join(", ", cfg.Processes.Concat(cfg.ProcessKeywords.Select(k => "包含 " + k))))
                 : string.Format("已还原 {0} 个窗口", count);
             Program.LogRun((isHide ? "隐藏成功：" : "还原成功：") + count + " 个窗口");
             ShowActionTip(msg);
@@ -91,11 +100,22 @@ public class TrayContext : ApplicationContext
         watcher = new System.Windows.Forms.Timer { Interval = Math.Max(100, cfg.WatchIntervalMs) };
         watcher.Tick += (s, e) =>
         {
-            engine.WatchStep();
+            if (Interlocked.CompareExchange(ref watcherQueued, 1, 0) == 0
+                && !ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        if (!exiting) engine.WatchStep();
+                    }
+                    catch (Exception ex) { Program.LogUiError(ex); }
+                    finally { Interlocked.Exchange(ref watcherQueued, 0); }
+                }))
+                Interlocked.Exchange(ref watcherQueued, 0);
+
             // 配置文件被修改后自动重载（无需手动点“重载配置”）
             try
             {
-                if (File.GetLastWriteTimeUtc(cfg.Path) != cfgMTime)
+                if (File.GetLastWriteTimeUtc(cfg.Path) != cfg.MTime)
                     ApplyReload("检测到配置修改，已自动重载");
             }
             catch { }
@@ -104,8 +124,8 @@ public class TrayContext : ApplicationContext
 
         StartUpdateCheck();
 
-        // 启动时直接显示主页（而不是只在托盘）
-        ShowHome();
+        // 等消息循环启动后显示主页，让任务栏查询图标时 UI 线程能够及时响应。
+        hotwin.BeginInvoke((Action)ShowHome);
     }
 
     // 启动后静默检查更新：旧版本才提示，网络失败不打扰
@@ -154,20 +174,37 @@ public class TrayContext : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Renderer = new ToolStripProfessionalRenderer(new DarkMenuColors());
         menu.ShowImageMargin = false;
-        menu.Font = new Font("Microsoft YaHei UI", 9F);
+        menu.Font = Theme.FontBody;
 
         AddMenuItem(menu, "主页... (&M)", (s, e) => ShowHome());
         miHide = AddMenuItem(menu, "一键隐藏 (&H)", (s, e) => DoHide());
         miShow = AddMenuItem(menu, "一键还原 (&S)", (s, e) => DoShow());
-        miShow.Enabled = engine.HiddenCount > 0;
+        miShow.Enabled = engine.HasActiveSession;
         AddMenuItem(menu, "-", null);
         miAutorun = AddMenuItem(menu, "开机自启", AutorunToggled);
         miAutorun.CheckOnClick = true;
         miAutorun.Checked = AutorunEnabled();
-        AddMenuItem(menu, "关于 quickHide", (s, e) => ShowAbout());
+        AddMenuItem(menu, "发送桌面快捷方式", (s, e) => SendDesktopShortcut());
         AddMenuItem(menu, "-", null);
+        AddMenuItem(menu, "关于 quickHide", (s, e) => ShowAbout());
         AddMenuItem(menu, "退出", (s, e) => ExitApp());
         return menu;
+    }
+
+    // 发送桌面快捷方式：图标由 exe 内嵌的 app.ico 提供，这里显式写 IconLocation 并刷新图标缓存
+    void SendDesktopShortcut()
+    {
+        string error, linkPath;
+        bool ok = ShortcutService.Create(out error, out linkPath);
+        if (ok)
+            ShowTip("已在桌面创建快捷方式：quickHide", true);
+        else if (!string.IsNullOrEmpty(linkPath))
+            ShowWarn("快捷方式已创建，但" + error); // 快捷方式可用，只是图标不是官方图标
+        else
+        {
+            Program.LogRun("创建桌面快捷方式失败：" + (error ?? "未知原因"));
+            ShowWarn("创建桌面快捷方式失败：" + (error ?? "未知原因"));
+        }
     }
 
     ToolStripMenuItem AddMenuItem(ContextMenuStrip menu, string text, EventHandler onClick)
@@ -184,30 +221,53 @@ public class TrayContext : ApplicationContext
     {
         try
         {
+            if (exiting) return;
+            if (hotwin.InvokeRequired)
+            {
+                hotwin.BeginInvoke((Action)UpdateMenuState);
+                return;
+            }
             bool has = engine.HiddenCount > 0;
-            miShow.Enabled = has;
+            miShow.Enabled = engine.HasActiveSession;
             tray.Text = has
                 ? string.Format("quickHide - 已隐藏 {0} 个窗口", engine.HiddenCount)
                 : "quickHide - 未隐藏";
         }
-        catch { } // 工作线程跨线程更新控件时静默（balloon 提示已在 ShowTip 中完成）
+        catch { } // 退出中控件可能已经销毁。
+    }
+
+    // UI 线程按收到的顺序排队，避免后台线程的调度顺序颠倒隐藏/还原。
+    void QueueAction(Action action)
+    {
+        if (exiting) return;
+        Action run = delegate
+        {
+            if (exiting) return;
+            try { action(); }
+            catch (Exception ex) { Program.LogUiError(ex); }
+        };
+        if (actionTail == null) actionTail = System.Threading.Tasks.Task.Factory.StartNew(run);
+        else actionTail = actionTail.ContinueWith(_ => run(), System.Threading.Tasks.TaskScheduler.Default);
     }
 
     void DoHide()
     {
+        if (exiting) return;
         SyncCheckedProcesses();
         // 窗口模式：只隐藏勾选的目标窗口（Chrome 多开可只藏其一），绝不回退进程清单——
         // 否则主页关闭/未勾选时会按进程清单隐藏，还弹误导性的"未找到目标进程"提示
         if (cfg.ListMode == "window")
         {
-            var winTargets = (home != null && !home.IsDisposed) ? home.CollectWindowTargets() : null;
+            // 设置里的默认进程应自动成为窗口目标（主页未开/未手动勾选时也能隐藏）
+            EnsureWindowTargetsFromConfig();
+            var winTargets = windowTargets.Snapshot();
             if (winTargets == null || winTargets.Count == 0)
             {
-                Program.LogRun("隐藏（窗口模式）：无可执行目标（主页已关闭或未勾选窗口）");
-                ShowTip("窗口模式：请先打开主页勾选要隐藏的窗口", false);
+                Program.LogRun("隐藏（窗口模式）：无可执行目标（未勾选窗口且默认进程无匹配窗口）");
+                ShowWarn("窗口模式：请勾选窗口，或在设置中添加默认进程");
                 return;
             }
-            System.Threading.Tasks.Task.Factory.StartNew(() =>
+            QueueAction(() =>
             {
                 try
                 {
@@ -224,11 +284,11 @@ public class TrayContext : ApplicationContext
                     if (stale > 0 && home != null && !home.IsDisposed)
                         home.BeginInvoke((Action)(() => home.ForgetWindowTargets(dead)));
                     if (n == 0 && stale == winTargets.Count)
-                        ShowTip("勾选的窗口已关闭或失效，请刷新列表后重新勾选", false);
+                        ShowWarn("勾选的窗口已关闭或失效，请刷新列表后重新勾选");
                     else if (n == 0 && engine.HiddenCount == 0)
                     {
                         Program.LogRun("隐藏结果：目标窗口当前均不可见（可能已退出或被其他程序隐藏）");
-                        ShowTip("目标窗口当前不可见，未能隐藏", false);
+                        ShowWarn("目标窗口当前不可见，未能隐藏");
                     }
                     RefreshWindowListUi();
                 }
@@ -237,16 +297,16 @@ public class TrayContext : ApplicationContext
             return;
         }
         // 进程模式：按清单 HideAll
-        System.Threading.Tasks.Task.Factory.StartNew(() =>
+        QueueAction(() =>
         {
             try
             {
                 int n = engine.HideAll();
-                Program.LogRun("隐藏（进程模式）：清单 " + cfg.Processes.Count + " 个软件，成功 " + n);
+                Program.LogRun("隐藏（进程模式）：完整名称 " + cfg.Processes.Count + " 项，关键词 " + cfg.ProcessKeywords.Count + " 项，成功 " + n);
                 if (n == 0 && engine.HiddenCount == 0)
                 {
                     Program.LogRun("隐藏结果：未找到目标进程的可见窗口");
-                    ShowTip("未找到目标进程的可见窗口", false);
+                    ShowWarn("未找到目标进程的可见窗口");
                 }
             }
             catch (Exception ex) { Program.LogUiError(ex); }
@@ -255,17 +315,20 @@ public class TrayContext : ApplicationContext
 
     void DoShow()
     {
+        if (exiting) return;
         SyncCheckedProcesses();
-        System.Threading.Tasks.Task.Factory.StartNew(() =>
+        QueueAction(() =>
         {
             try
             {
-                engine.RestoreAll();
-                Program.LogRun("还原：全部窗口已还原");
+                int n = engine.RestoreAll();
+                int remaining = engine.HiddenCount;
+                Program.LogRun("还原：成功 " + n + " 个窗口，待重试 " + remaining + " 个");
+                if (remaining > 0 || AudioMuter.PendingSuspendCount > 0)
+                    ShowWarn("部分窗口或进程尚未恢复，请再次还原；失败记录已保留");
                 if (cfg.ListMode == "window" && home != null && !home.IsDisposed)
                 {
-                    // 全部还原后清空勾选目标（旧句柄/已还原窗口不再作为下次隐藏目标），并刷新列表
-                    home.BeginInvoke((Action)(() => home.ForgetAllWindowTargets()));
+                    // 还原不改变用户选定的目标，允许重复隐藏/显示。
                     RefreshWindowListUi();
                 }
             }
@@ -286,11 +349,15 @@ public class TrayContext : ApplicationContext
 
     void DoScale()
     {
+        if (exiting) return;
         SyncCheckedProcesses();
-        int n = engine.ApplyConfiguredScales();
-        if (n > 0) ShowActionTip(string.Format("已缩放 {0} 个窗口", n));
-        else if (cfg.Scale.Count == 0) ShowTip("还没有配置缩放比例（双击进程行设置）", false);
-        else ShowTip("没有找到可缩放的可见窗口", false);
+        QueueAction(() =>
+        {
+            int n = engine.ApplyConfiguredScales();
+            if (n > 0) ShowActionTip(string.Format("已缩放 {0} 个窗口", n));
+            else if (cfg.Scale.Count == 0) ShowWarn("还没有配置缩放比例（双击进程行设置）");
+            else ShowWarn("没有找到可缩放的可见窗口");
+        });
     }
 
     // 主页开着时，把进程面板的当前勾选同步进内存配置：勾选立即生效，无需先点"保存并应用"
@@ -301,7 +368,7 @@ public class TrayContext : ApplicationContext
         {
             if (home == null || home.IsDisposed) return;
             var list = home.CollectCheckedProcesses();
-            if (list != null && list.Count >= 0) cfg.Processes = list;
+            if (list != null) cfg.Processes = list;
         }
         catch { }
     }
@@ -309,14 +376,16 @@ public class TrayContext : ApplicationContext
     void ShowHome()
     {
         if (home == null || home.IsDisposed) home = new HomeForm(this);
+        if (home.WindowState == FormWindowState.Minimized) home.WindowState = FormWindowState.Normal;
         home.Show();
         home.Activate();
+        home.RefreshStatus();
     }
 
     // 让 mtime 监视器忽略刚才那次程序自己写的 ini（避免无意义的重载气泡）
     internal void SyncCfgMTime()
     {
-        try { cfgMTime = File.GetLastWriteTimeUtc(cfg.Path); } catch { }
+        try { cfg.MTime = File.GetLastWriteTimeUtc(cfg.Path); } catch { }
     }
 
     // 成功确认类提示（已隐藏/已还原/已缩放/配置重载/热键已生效）：受“操作成功后弹窗提醒”开关控制；
@@ -324,25 +393,38 @@ public class TrayContext : ApplicationContext
     void ShowActionTip(string text)
     {
         if (!cfg.RemindOnRebind) return;
-        ShowTip(text, false);
+        ShowToast(text, null, ToastKind.Ok);
     }
 
     internal void ShowTip(string text, bool info)
     {
         pendingUpdateVersion = null; // 普通提示会顶掉更新提醒
         // 系统气泡可能被 Win11 勿扰/通知设置静默吞掉，改用应用内浮层保证可见
-        ShowToast(text, null);
+        ShowToast(text, null, ToastKind.Info);
+    }
+
+    // 失败/受阻类提示：琥珀色强调，和"操作成功"的绿色回执区分开
+    internal void ShowWarn(string text)
+    {
+        pendingUpdateVersion = null;
+        ShowToast(text, null, ToastKind.Warn);
     }
 
     // 右下角应用内 toast；ShowTip 可能被工作线程调用（隐藏动作/引擎事件），转发到 UI 线程
     void ShowToast(string text, Action click)
     {
+        ShowToast(text, click, ToastKind.Info);
+    }
+
+    void ShowToast(string text, Action click, ToastKind kind)
+    {
         try
         {
+            if (exiting) return;
             if (hotwin.InvokeRequired)
-                hotwin.BeginInvoke((Action)delegate { ToastWindow.Show(text, click); });
+                hotwin.BeginInvoke((Action)delegate { if (!exiting) ToastWindow.Show(text, click, kind); });
             else
-                ToastWindow.Show(text, click);
+                ToastWindow.Show(text, click, kind);
         }
         catch { } // 退出中热键窗口已销毁，静默
     }
@@ -535,9 +617,20 @@ public class TrayContext : ApplicationContext
     // 返回热键是否全部注册成功；失败时旧热键已回退，弹窗也已提示
     internal bool ApplyReload(string tip)
     {
-        bool prevHideTaskbar = cfg.HideTaskbarWhenScaled;
         Config newCfg = Config.Load(cfg.Path);
+        // SettingsPanel can write directly to cfg before requesting a reload.
+        bool processRulesChanged = !cfg.Processes.SequenceEqual(newCfg.Processes)
+            || !cfg.ProcessKeywords.SequenceEqual(newCfg.ProcessKeywords)
+            || !cfg.ProcessExclusions.SequenceEqual(newCfg.ProcessExclusions);
+        bool refreshList = appliedListMode != newCfg.ListMode
+            || appliedShowBackgroundProcs != newCfg.ShowBackgroundProcs
+            || processRulesChanged
+            || (newCfg.ListMode == "process" && (cfg.Scale.Count != newCfg.Scale.Count
+                || newCfg.Scale.Any(kv => !cfg.Scale.ContainsKey(kv.Key) || cfg.Scale[kv.Key] != kv.Value)));
         cfg.Processes = newCfg.Processes;
+        cfg.ProcessKeywords = newCfg.ProcessKeywords;
+        cfg.ProcessExclusions = newCfg.ProcessExclusions;
+        cfg.ProcessInputMode = newCfg.ProcessInputMode;
         cfg.ExtraClasses = newCfg.ExtraClasses;
         cfg.HideHotkey = newCfg.HideHotkey;
         cfg.ShowHotkey = newCfg.ShowHotkey;
@@ -546,8 +639,17 @@ public class TrayContext : ApplicationContext
         cfg.WatchIntervalMs = newCfg.WatchIntervalMs;
         cfg.RestoreOnExit = newCfg.RestoreOnExit;
         cfg.HideTaskbarWhenScaled = newCfg.HideTaskbarWhenScaled;
+        cfg.MuteOnHide = newCfg.MuteOnHide;
+        cfg.ShowBackgroundProcs = newCfg.ShowBackgroundProcs;
+        cfg.SuspendOnHide = newCfg.SuspendOnHide;
+        cfg.ListMode = newCfg.ListMode;
+        cfg.RemindOnRebind = newCfg.RemindOnRebind;
+        cfg.MTime = newCfg.MTime;
+        cfg.Path = newCfg.Path;
         watcher.Interval = Math.Max(100, cfg.WatchIntervalMs);
-        cfgMTime = newCfg.MTime;
+        appliedListMode = cfg.ListMode;
+        appliedShowBackgroundProcs = cfg.ShowBackgroundProcs;
+        if (refreshList && home != null && !home.IsDisposed) home.RefreshWindowList();
 
         bool hotkeysOk = RegisterHotkeys();
         if (!hotkeysOk)
@@ -556,15 +658,70 @@ public class TrayContext : ApplicationContext
             try
             {
                 Config.WriteCurrent(cfg, cfg.Path);
-                cfgMTime = File.GetLastWriteTimeUtc(cfg.Path);
+                SyncCfgMTime();
             }
             catch { }
         }
-        if (prevHideTaskbar != cfg.HideTaskbarWhenScaled)
+        if (appliedHideTaskbarWhenScaled != cfg.HideTaskbarWhenScaled)
+        {
             engine.ApplyTaskbarOption();
+            appliedHideTaskbarWhenScaled = cfg.HideTaskbarWhenScaled;
+        }
+        if (home != null && !home.IsDisposed)
+        {
+            // 外部重载（配置文件被改）才回填设置页控件；本页刚保存时只刷新底部状态条，
+            // 避免把用户正在编辑的输入框值覆盖掉
+            if (tip != null) home.RefreshSettings();
+            else home.RefreshStatus();
+        }
         if (hotkeysOk && tip != null) ShowActionTip(tip); // 失败提示已单独弹窗；重载提示受提醒开关控制
         UpdateMenuState();
         return hotkeysOk;
+    }
+
+    // 按设置中的默认进程/关键词，把匹配窗口补进窗口模式勾选（尊重用户手动取消）
+    internal void EnsureWindowTargetsFromConfig()
+    {
+        if (cfg.ListMode != "window") return;
+        if (cfg.Processes.Count == 0 && cfg.ProcessKeywords.Count == 0) return;
+        try
+        {
+            foreach (var w in engine.EnumWindowRows())
+            {
+                if (cfg.MatchesProcess(w.ProcName))
+                    windowTargets.EnsureDefault(w.Hwnd);
+            }
+        }
+        catch (Exception ex) { Program.LogUiError(ex); }
+    }
+
+    // 进程页右键：把当前行进程加入默认完整进程名并落盘
+    internal void AddDefaultProcess(string procName)
+    {
+        string n = Config.NormProc(procName);
+        if (n.Length == 0) return;
+        if (!cfg.Processes.Contains(n)) cfg.Processes.Add(n);
+        var kept = new List<string>();
+        foreach (string x in cfg.ProcessExclusions)
+            if (Config.NormProc(x) != n) kept.Add(x);
+        cfg.ProcessExclusions = kept;
+        try
+        {
+            Config.WriteCurrent(cfg, cfg.Path);
+            SyncCfgMTime();
+        }
+        catch (Exception ex)
+        {
+            ShowWarn("保存默认进程失败：" + ex.Message);
+            return;
+        }
+        EnsureWindowTargetsFromConfig();
+        if (home != null && !home.IsDisposed)
+        {
+            home.RefreshSettings();
+            home.RefreshWindowList();
+        }
+        ShowTip("已添加到默认进程：" + n, false);
     }
 
     // 双击进程行确认后立即缩放，并把比例写回配置
@@ -577,7 +734,7 @@ public class TrayContext : ApplicationContext
         try
         {
             Config.WriteCurrent(cfg, cfg.Path);
-            cfgMTime = File.GetLastWriteTimeUtc(cfg.Path);
+            SyncCfgMTime();
         }
         catch { }
         return engine.ScaleProcess(n, pct);
@@ -614,78 +771,33 @@ public class TrayContext : ApplicationContext
         return vk != 0;
     }
 
-    internal const string AutorunTaskName = "QuickHide";
-
-    // requireAdministrator 程序放进注册表 Run 键会被登录时静默跳过，
-    // 计划任务（ONLOGON + HIGHEST）才是提权程序开机自启的可靠方案
     internal static bool AutorunEnabled()
     {
-        string output;
-        if (RunSchtasks("/Query /TN \"" + AutorunTaskName + "\"", out output)) return true;
-        // 兼容旧版注册表方式
-        using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-            return k != null && k.GetValue("QuickHide") != null;
+        return Autorun.IsEnabled();
     }
 
-    internal static void SetAutorunRegistry(bool on)
+    internal static bool SetAutorunRegistry(bool on)
     {
-        if (on)
-        {
-            string output;
-            RunSchtasks("/Create /F /TN \"" + AutorunTaskName + "\" /TR \"" + Application.ExecutablePath + "\" /SC ONLOGON /RL HIGHEST", out output);
-            RemoveLegacyRunKey(); // 迁移：清理旧版注册表自启，避免重复启动
-        }
-        else
-        {
-            string output;
-            RunSchtasks("/Delete /F /TN \"" + AutorunTaskName + "\"", out output);
-            RemoveLegacyRunKey();
-        }
-    }
-
-    static bool RunSchtasks(string args, out string output)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("schtasks.exe", args)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using (var p = Process.Start(psi))
-            {
-                output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-                p.WaitForExit(10000);
-                return p.ExitCode == 0;
-            }
-        }
-        catch { output = ""; return false; }
-    }
-
-    static void RemoveLegacyRunKey()
-    {
-        try
-        {
-            using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-                k.DeleteValue("QuickHide", false);
-        }
-        catch { }
+        return Autorun.SetEnabled(on, Application.ExecutablePath);
     }
 
     void AutorunToggled(object s, EventArgs e)
     {
-        SetAutorunRegistry(miAutorun.Checked);
+        if (!SetAutorunRegistry(miAutorun.Checked))
+        {
+            miAutorun.Checked = AutorunEnabled();
+            ShowTip("开机自启设置失败，请重试", true);
+            return;
+        }
         ShowTip(miAutorun.Checked ? "已开启开机自启" : "已关闭开机自启", false);
     }
 
     void ExitApp()
     {
         Program.LogRun("退出程序（当前隐藏 " + engine.HiddenCount + " 个窗口，退出还原=" + (cfg.RestoreOnExit ? "开" : "关") + "）");
-        if (cfg.RestoreOnExit && engine.HiddenCount > 0) engine.RestoreAll();
-        engine.RestoreTaskbarButtons();
+        exiting = true;
         watcher.Stop();
+        engine.Stop(cfg.RestoreOnExit);
         UnregisterHotkeys();
         tray.Visible = false;
         tray.Dispose();

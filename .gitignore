@@ -10,6 +10,7 @@ QuickHide_new.exe
 QuickHide_v*.exe
 build_test/
 dist/
+local-test/
 notes.txt
 suspend_state.txt
 mute_state.txt

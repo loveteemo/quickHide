@@ -13,8 +13,14 @@ set VER=%VER:"=%
 set VER=%VER:;=%
 echo Version: %VER%
 if not exist dist mkdir dist
-dir /b /s src\*.cs > build_sources.tmp
-"%CSC%" /nologo /optimize /target:winexe /platform:anycpu /win32manifest:app.manifest /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Core.dll /r:System.Web.Extensions.dll /res:donate_wechat.png,QuickHide.donate_wechat.png /res:donate_alipay.jpg,QuickHide.donate_alipay.jpg /out:dist\quickHide-%VER%.exe @build_sources.tmp
+rem app.ico is used twice: as the Win32 icon resource (Explorer / desktop shortcut)
+rem and as a same-name managed resource (tray, title bar, about box pick the best size per DPI).
+if not exist app.ico (
+  echo ERROR: app.ico not found - shortcut/tray icon would fall back to a blank icon
+  exit /b 1
+)
+(for /f "delims=" %%f in ('dir /b /s src\*.cs') do @echo "%%f") > build_sources.tmp
+"%CSC%" /nologo /optimize /target:winexe /platform:anycpu /win32manifest:app.manifest /win32icon:app.ico /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Core.dll /r:System.Web.Extensions.dll /res:app.ico,QuickHide.app.ico /res:donate_wechat.png,QuickHide.donate_wechat.png /res:donate_alipay.jpg,QuickHide.donate_alipay.jpg /out:dist\quickHide-%VER%.exe @build_sources.tmp
 set EXITCODE=%ERRORLEVEL%
 del build_sources.tmp 2>nul
 if not "%EXITCODE%"=="0" (

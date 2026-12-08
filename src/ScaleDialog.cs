@@ -16,20 +16,28 @@ namespace quickHide
     class ScaleDialog : Form
     {
         readonly NumericUpDown num;
+        readonly Label lblPreview;
+        readonly Size baseSize; // 缩放基准（窗口当前大小）；Empty = 未知
         public int Percent { get; private set; }
 
         public ScaleDialog(string procName, int current)
+            : this(procName, current, Size.Empty)
         {
+        }
+
+        public ScaleDialog(string procName, int current, Size baseSize)
+        {
+            this.baseSize = baseSize;
             Text = "窗口缩放 - " + procName;
             Icon = Theme.AppIcon;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             MinimizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(390, 196);
+            ClientSize = new Size(390, 226);
             BackColor = Theme.Bg;
             ForeColor = Theme.Fg;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Font = Theme.FontBody;
             AutoScaleMode = AutoScaleMode.Dpi;
 
             Controls.Add(new Label
@@ -52,6 +60,7 @@ namespace quickHide
             };
             Percent = HideEngine.ClampScale(current);
             num.Value = Percent;
+            num.ValueChanged += delegate { UpdatePreview(); };
             Controls.Add(num);
             Controls.Add(new Label
             {
@@ -60,18 +69,29 @@ namespace quickHide
                 ForeColor = Theme.FgDim,
                 Location = new Point(130, 50),
             });
+
+            // 实时显示"基准 → 目标"，方便核对缩放是否按当前窗口尺寸计算
+            lblPreview = new Label
+            {
+                AutoSize = false,
+                Size = new Size(350, 22),
+                ForeColor = Theme.Accent,
+                Location = new Point(20, 82),
+            };
+            Controls.Add(lblPreview);
+
             Controls.Add(new Label
             {
-                Text = "确认后立即缩放该进程的所有窗口。\r\n隐藏中的窗口会在还原时按该比例显示。",
+                Text = "以窗口当前大小为准：你在游戏里改过分辨率，\r\n下次缩放会按新尺寸重新计算。",
                 AutoSize = false,
                 Size = new Size(350, 40),
                 ForeColor = Theme.FgDim,
-                Location = new Point(20, 82),
+                Location = new Point(20, 110),
             });
 
             var btnRow = new FlowLayoutPanel
             {
-                Location = new Point(20, 136),
+                Location = new Point(20, 166),
                 Size = new Size(350, 38),
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,
@@ -90,6 +110,28 @@ namespace quickHide
             Controls.Add(btnRow);
             AcceptButton = btnOk;
             CancelButton = btnCancel;
+
+            UpdatePreview();
+        }
+
+        void UpdatePreview()
+        {
+            int pct = (int)num.Value;
+            if (baseSize.Width <= 0 || baseSize.Height <= 0)
+            {
+                lblPreview.Text = "缩放以窗口当前大小为准";
+                return;
+            }
+            if (pct >= 100)
+            {
+                lblPreview.Text = string.Format("基准 {0} × {1} → 还原为该大小",
+                    baseSize.Width, baseSize.Height);
+                return;
+            }
+            int w = (int)Math.Round(baseSize.Width * pct / 100.0);
+            int h = (int)Math.Round(baseSize.Height * pct / 100.0);
+            lblPreview.Text = string.Format("基准 {0} × {1} → {2}% 后 {3} × {4}",
+                baseSize.Width, baseSize.Height, pct, w, h);
         }
 
         protected override void OnHandleCreated(EventArgs e)

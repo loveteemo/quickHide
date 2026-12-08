@@ -5,65 +5,109 @@ using System.Windows.Forms;
 
 namespace quickHide
 {
-    // 滑动开关（自绘，iOS 风格）：ON=强调蓝胶囊+右侧白圆，OFF=深灰胶囊+左侧白圆；单击切换
-    class ToggleSwitch : Control
+    // 使用 CheckBox 保留键盘操作与辅助功能语义，自绘与深色设置页一致的开关。
+    class ToggleSwitch : CheckBox
     {
-        bool isChecked;
-        public event EventHandler CheckedChanged;
-
-        public bool Checked
-        {
-            get { return isChecked; }
-            set
-            {
-                if (isChecked == value) return;
-                isChecked = value;
-                Invalidate();
-                if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
-            }
-        }
+        bool hovered;
+        bool pressed;
 
         public ToggleSwitch()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            Size = new Size(36, 18);
+            AutoSize = false;
+            Size = new Size(42, 24);
             Cursor = Cursors.Hand;
+            TabStop = true;
+            Text = "";
         }
+
+        protected override void OnCheckedChanged(EventArgs e)
+        {
+            base.OnCheckedChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode != Keys.Enter) return;
+            OnClick(EventArgs.Empty);
+            e.Handled = e.SuppressKeyPress = true;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = pressed = false;
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) pressed = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            pressed = false;
+            Invalidate();
+        }
+
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
+            g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            // 轨道：完整圆角胶囊（左右两个半圆 + 自动连线闭合）
-            int pad = 2;
-            int trackH = Height - pad * 2;          // 16
-            int trackW = Width - pad * 2;           // 40
-            int tx = pad, ty = pad;
-            int r = trackH / 2;                     // 半径 = 8，直径 = 16
-
-            using (var gp = new GraphicsPath())
+            float scale = Height / 28F;
+            var track = new RectangleF(2 * scale, 3 * scale, Width - 4 * scale, Height - 6 * scale);
+            if (track.Width < track.Height || track.Height <= 0) return;
+            Color fill = Enabled ? (Checked ? Theme.Accent : Theme.Lighten(Theme.Btn, 8)) : Theme.Panel;
+            if (Enabled && hovered) fill = Theme.Lighten(fill, pressed ? 2 : 10);
+            using (var path = Capsule(track))
             {
-                gp.AddArc(tx, ty, r * 2, r * 2, 90, 180);                    // 左半圆
-                gp.AddArc(tx + trackW - r * 2 - 1, ty, r * 2, r * 2, 270, 180); // 右半圆
-                gp.CloseFigure();
-                using (var b = new SolidBrush(isChecked ? Theme.Accent : Theme.Btn))
-                    g.FillPath(b, gp);
+                using (var brush = new SolidBrush(fill)) g.FillPath(brush, path);
+                using (var pen = new Pen(Checked ? fill : Theme.Lighten(Theme.Border, 12), Math.Max(1, scale)))
+                    g.DrawPath(pen, path);
             }
 
-            // 滑块：正圆（直径 = 轨道高 - 4），ON 靠右 / OFF 靠左，四周留 3px
-            int knob = trackH - 6;
-            int kx = isChecked ? tx + trackW - knob - 3 : tx + 3;
-            int ky = ty + (trackH - knob) / 2;
-            using (var b = new SolidBrush(Color.White))
-                g.FillEllipse(b, kx, ky, knob, knob);
+            float diameter = track.Height - 4 * scale;
+            float x = Checked ? track.Right - diameter - 2 * scale : track.Left + 2 * scale;
+            float y = track.Top + 2 * scale;
+            using (var shadow = new SolidBrush(Color.FromArgb(40, Color.Black)))
+                g.FillEllipse(shadow, x, y + scale, diameter, diameter);
+            using (var brush = new SolidBrush(Enabled ? (Checked ? Color.White : Theme.Fg) : Theme.FgDim))
+                g.FillEllipse(brush, x, y, diameter, diameter);
+
+            if (Focused && ShowFocusCues)
+            {
+                track.Inflate(1.5F * scale, 1.5F * scale);
+                using (var path = Capsule(track))
+                using (var pen = new Pen(Theme.Accent, Math.Max(1, scale))) g.DrawPath(pen, path);
+            }
         }
 
-        protected override void OnClick(EventArgs e)
+        static GraphicsPath Capsule(RectangleF bounds)
         {
-            base.OnClick(e);
-            Checked = !Checked;
+            var path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, bounds.Height, bounds.Height, 90, 180);
+            path.AddArc(bounds.Right - bounds.Height, bounds.Top, bounds.Height, bounds.Height, 270, 180);
+            path.CloseFigure();
+            return path;
         }
     }
 }

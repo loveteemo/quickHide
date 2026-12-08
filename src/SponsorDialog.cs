@@ -26,7 +26,7 @@ namespace quickHide
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Bg;
             ForeColor = Theme.Fg;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Font = Theme.FontBody;
             AutoScaleMode = AutoScaleMode.Dpi;
 
             var root = new TableLayoutPanel

@@ -15,11 +15,15 @@ namespace quickHide
 {
     class AboutDialog : Form
     {
-        readonly Label lblUpdate;
+        readonly RichTextBox txtUpdate;
         readonly Button btnCheck, btnOpenPage;
         System.Net.WebClient dlClient;
         string pendingVer; // 有更新时 = 新版本号，此时“检查更新”按钮变身为“下载”
+        string pendingFileUrl;
+        string pendingSha;
+        string activeTempFile;
         bool downloading;
+        bool closing;
 
         public AboutDialog(TrayContext owner)
         {
@@ -31,10 +35,10 @@ namespace quickHide
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Bg;
             ForeColor = Theme.Fg;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Font = Theme.FontBody;
             AutoScaleMode = AutoScaleMode.Dpi;
 
-            // 自适应纵向布局：内容自动撑开，底部按钮区固定留白，绝不贴边
+            // 更新说明在中间滚动，底部信息和按钮始终保留空间。
             var root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -65,7 +69,7 @@ namespace quickHide
             };
             var pic = new PictureBox
             {
-                Image = Theme.AppIcon.ToBitmap(),
+                Image = Theme.AppIconLarge.ToBitmap(),
                 SizeMode = PictureBoxSizeMode.Normal,
                 Size = new Size(32, 32),
                 Margin = new Padding(0, 2, 12, 0),
@@ -75,7 +79,7 @@ namespace quickHide
                 Text = "quickHide " + Program.Version,
                 AutoSize = true,
                 ForeColor = Color.White,
-                Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
+                Font = Theme.FontTitle,
                 Margin = new Padding(0, 4, 0, 0),
             };
             head.Controls.Add(pic);
@@ -105,16 +109,23 @@ namespace quickHide
                 Margin = new Padding(2, 0, 0, 10),
             };
 
-            // ---- 更新信息（平时隐藏，占用中间弹性区域）----
-            lblUpdate = new Label
+            // ---- 更新信息（长说明在固定区域内换行、滚动，可选择复制）----
+            txtUpdate = new RichTextBox
             {
-                Text = "",
-                AutoSize = false,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
                 Dock = DockStyle.Fill,
+                BackColor = Theme.Bg,
                 ForeColor = Theme.Warn,
+                Font = Theme.FontBody,
+                ScrollBars = RichTextBoxScrollBars.Vertical,
+                WordWrap = true,
+                DetectUrls = false,
+                AccessibleName = "更新说明",
                 Visible = false,
                 Margin = new Padding(2, 6, 0, 6),
             };
+            txtUpdate.HandleCreated += (s, e) => Win32.EnableDarkScrollbars(txtUpdate.Handle);
 
             // ---- 权限说明 ----
             var note = new Label
@@ -169,7 +180,7 @@ namespace quickHide
                 Text = "SHA256 " + ComputeSelfSha256(),
                 AutoSize = true,
                 ForeColor = Theme.FgDim,
-                Font = new Font("Consolas", 8F),
+                Font = Theme.FontMono,
                 Margin = new Padding(2, 2, 0, 0),
             };
 
@@ -186,22 +197,17 @@ namespace quickHide
             var btnClose = Theme.MakeButton("关闭", false);
             btnClose.Click += (s, e) => Close();
             btnOpenPage = Theme.MakeButton("打开发布页", false);
-            btnOpenPage.Visible = false;
+            btnOpenPage.Visible = true;
             btnOpenPage.Click += (s, e) =>
             {
-                try { Process.Start(Program.ReleasePageUrl); } catch { }
+                try { Process.Start(Program.ReleasePageUrl); }
+                catch { MessageBox.Show(this, "请手动打开发布页：" + Program.ReleasePageUrl, "quickHide", MessageBoxButtons.OK, MessageBoxIcon.Information); }
             };
             btnCheck = Theme.MakeButton("检查更新", false);
             btnCheck.Click += (s, e) =>
             {
                 if (pendingVer != null && !downloading) StartDownload();
                 else CheckUpdate();
-            };
-            var btnFeedback = Theme.MakeButton("反馈", false);
-            btnFeedback.Click += (s, e) =>
-            {
-                try { Process.Start(Program.FeedbackUrl); }
-                catch { MessageBox.Show(this, "请手动打开反馈地址：" + Program.FeedbackUrl, "quickHide", MessageBoxButtons.OK, MessageBoxIcon.Information); }
             };
             var btnDonate = Theme.MakeButton("支持", true);
             btnDonate.Click += (s, e) =>
@@ -216,12 +222,11 @@ namespace quickHide
             btnRow.Controls.Add(btnOpenPage);
             btnRow.Controls.Add(btnCheck);
             btnRow.Controls.Add(btnDonate);
-            btnRow.Controls.Add(btnFeedback);
 
             root.Controls.Add(head, 0, 0);
             root.Controls.Add(intro, 0, 1);
             root.Controls.Add(features, 0, 2);
-            root.Controls.Add(lblUpdate, 0, 3);
+            root.Controls.Add(txtUpdate, 0, 3);
             root.Controls.Add(note, 0, 4);
             root.Controls.Add(authorRow, 0, 5);
             root.Controls.Add(hash, 0, 6);
@@ -229,7 +234,7 @@ namespace quickHide
 
             Controls.Add(root);
 
-            // 先按内容算一个合适的初始高度（宽度固定 520，高度自适应 + 底部留白）
+            // 给更新说明预留阅读空间，并限制在当前屏幕的工作区内。
             int contentH = head.PreferredSize.Height + 6
                          + intro.PreferredSize.Height + 14
                          + features.PreferredSize.Height + 10
@@ -237,7 +242,8 @@ namespace quickHide
                          + authorRow.PreferredSize.Height + 4
                          + hash.PreferredSize.Height + 2
                          + 62 + 44; // 按钮区 + 上下 padding
-            ClientSize = new Size(520, Math.Max(300, contentH));
+            int maxHeight = Screen.FromControl(this).WorkingArea.Height - 80;
+            ClientSize = new Size(520, Math.Min(maxHeight, Math.Max(480, contentH + 180)));
         }
 
         // 本程序 exe 的 SHA256（与发布页公布的哈希比对，校验是否官方原包）
@@ -264,55 +270,56 @@ namespace quickHide
         {
             btnCheck.Enabled = false;
             btnCheck.Text = "检查中...";
-            lblUpdate.Visible = false;
-            btnOpenPage.Visible = false;
+            txtUpdate.Visible = false;
 
             System.Threading.Tasks.Task.Factory.StartNew(() =>
             {
-                string latestDate, latestNotes, failMsg;
-                string latestVer = Program.FetchLatestVersion(out latestDate, out latestNotes, out failMsg);
-                string officialSha = (Program.latestSha ?? "").Trim().ToLowerInvariant();
+                string latestDate, latestNotes, failMsg, latestSha, latestFileUrl;
+                string latestVer = Program.FetchLatestVersion(out latestDate, out latestNotes, out failMsg,
+                    out latestSha, out latestFileUrl);
+                string officialSha = (latestSha ?? "").Trim().ToLowerInvariant();
                 string localSha = (ComputeSelfSha256() ?? "").ToLowerInvariant();
 
                 try
                 {
                     Invoke((Action)(() =>
                     {
-                        btnOpenPage.Visible = false;
-                        if (latestVer == null)
+                                    if (latestVer == null)
                         {
                             pendingVer = null;
+                            pendingFileUrl = null;
+                            pendingSha = null;
                             btnCheck.Enabled = true;
                             btnCheck.Text = "检查更新";
-                            lblUpdate.ForeColor = Theme.Warn;
-                            lblUpdate.Text = failMsg ?? "后台暂无发布版本";
-                            lblUpdate.Visible = true;
+                            txtUpdate.ForeColor = Theme.Warn;
+                            txtUpdate.Text = failMsg ?? "后台暂无发布版本";
+                            txtUpdate.Visible = true;
                             return;
                         }
                         if (Program.CompareVersion(latestVer, Program.Version) > 0)
                         {
-                            lblUpdate.ForeColor = Theme.Warn;
+                            txtUpdate.ForeColor = Theme.Warn;
                             string notesText = (latestNotes ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n");
                             string shaText = officialSha.Length == 64
                                 ? "\r\n官方安装包 SHA256：" + officialSha
                                 : "";
-                            lblUpdate.Text = "发现新版本 v" + latestVer + "（" + latestDate + "）\r\n" + notesText + shaText;
-                            lblUpdate.Visible = true;
+                            txtUpdate.Text = "发现新版本 v" + latestVer + "（" + latestDate + "）\r\n" + notesText + shaText;
+                            txtUpdate.Visible = true;
                             btnOpenPage.Visible = true;
                             pendingVer = latestVer;
+                            pendingFileUrl = latestFileUrl;
+                            pendingSha = officialSha;
                             btnCheck.Enabled = true;
                             btnCheck.Text = "下载 v" + latestVer; // 按钮变身：再点一次直接下载并启动
-                            // 内容变多时把窗口撑高，避免文字被裁切（只增不减）
-                            int need = lblUpdate.GetPreferredSize(new Size(lblUpdate.Width, 0)).Height + 12;
-                            if (need > lblUpdate.Height)
-                                ClientSize = new Size(ClientSize.Width, ClientSize.Height + (need - lblUpdate.Height));
                         }
                         else
                         {
                             pendingVer = null;
+                            pendingFileUrl = null;
+                            pendingSha = null;
                             btnCheck.Enabled = true;
                             btnCheck.Text = "检查更新";
-                            lblUpdate.ForeColor = Theme.Ok;
+                            txtUpdate.ForeColor = Theme.Ok;
                             string shaText = "";
                             if (officialSha.Length == 64)
                             {
@@ -321,8 +328,8 @@ namespace quickHide
                                 else
                                     shaText = "\r\n⚠ 官方 SHA256 校验：与当前程序不一致，请从官方渠道重新下载！";
                             }
-                            lblUpdate.Text = "当前已是最新版本（v" + Program.Version + "）" + shaText;
-                            lblUpdate.Visible = true;
+                            txtUpdate.Text = "当前已是最新版本（v" + Program.Version + "）" + shaText;
+                            txtUpdate.Visible = true;
                         }
                     }));
                 }
@@ -333,63 +340,121 @@ namespace quickHide
         // 下载新版本安装包（到运行目录，新实例启动时自动接管旧实例）
         void StartDownload()
         {
-            string url = Program.latestFileUrl;
-            if (string.IsNullOrEmpty(url))
+            string version = pendingVer;
+            string url = pendingFileUrl;
+            string officialSha = pendingSha;
+            Uri downloadUri;
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out downloadUri) ||
+                downloadUri.Scheme != Uri.UriSchemeHttps ||
+                !System.Text.RegularExpressions.Regex.IsMatch(version ?? "", @"^\d+(\.\d+){0,3}$") ||
+                !IsValidSha256(officialSha))
             {
-                MessageBox.Show(this, "发布信息里没有下载地址，请从发布页手动下载。", "quickHide",
+                MessageBox.Show(this, "发布信息缺少有效下载地址或 SHA256 校验值，请从发布页手动下载。", "quickHide",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string dest = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "quickHide-" + pendingVer + ".exe");
+
+            string dir = Path.GetDirectoryName(Application.ExecutablePath);
+            string dest = Path.Combine(dir, "quickHide-" + version + ".exe");
+            string temp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            activeTempFile = temp;
             downloading = true;
             btnCheck.Enabled = false;
             btnCheck.Text = "下载中 0%";
-            lblUpdate.ForeColor = Theme.FgDim;
-            lblUpdate.Text = "正在下载 v" + pendingVer + " ...";
-            lblUpdate.Visible = true;
+            txtUpdate.ForeColor = Theme.FgDim;
+            txtUpdate.Text = "正在下载 v" + version + " ...";
+            txtUpdate.Visible = true;
 
+            System.Net.WebClient client = null;
             try
             {
                 System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
-                dlClient = new System.Net.WebClient();
-                dlClient.DownloadProgressChanged += (s, e) =>
+                client = new System.Net.WebClient();
+                dlClient = client;
+                client.DownloadProgressChanged += (s, e) =>
                 {
-                    try { Invoke((Action)(() => { btnCheck.Text = "下载中 " + e.ProgressPercentage + "%"; })); } catch { }
+                    if (closing || IsDisposed) return;
+                    try { BeginInvoke((Action)(() => { if (!closing) btnCheck.Text = "下载中 " + e.ProgressPercentage + "%"; })); } catch { }
                 };
-                dlClient.DownloadFileCompleted += (s, e) =>
+                client.DownloadFileCompleted += (s, e) =>
                 {
-                    try { Invoke((Action)(() => DownloadDone(dest))); } catch { }
+                    if (IsDisposed || !IsHandleCreated)
+                    {
+                        TryDeleteFile(temp);
+                        client.Dispose();
+                        if (dlClient == client) dlClient = null;
+                        return;
+                    }
+                    try { BeginInvoke((Action)(() => DownloadDone(client, version, temp, dest, officialSha, e))); }
+                    catch
+                    {
+                        TryDeleteFile(temp);
+                        client.Dispose();
+                        if (dlClient == client) dlClient = null;
+                    }
                 };
-                dlClient.DownloadFileAsync(new Uri(url), dest);
+                client.DownloadFileAsync(downloadUri, temp);
             }
             catch (Exception ex)
             {
                 downloading = false;
+                TryDeleteFile(temp);
+                if (client != null) client.Dispose();
+                if (dlClient == client) dlClient = null;
                 btnCheck.Enabled = true;
-                btnCheck.Text = "下载 v" + pendingVer;
+                btnCheck.Text = "下载 v" + version;
                 MessageBox.Show(this, "下载失败：" + ex.Message, "quickHide",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
-        // 下载完成：校验官方 SHA256 → 自动启动新版本（新实例启动即结束旧实例）
-        void DownloadDone(string dest)
+        // 下载完成：检查结果并校验 SHA256 后，才将临时文件提交并启动
+        void DownloadDone(System.Net.WebClient client, string version, string temp, string dest, string officialSha,
+            System.ComponentModel.AsyncCompletedEventArgs e)
         {
+            if (activeTempFile == temp) activeTempFile = null;
             downloading = false;
-            string officialSha = (Program.latestSha ?? "").Trim().ToLowerInvariant();
-            bool shaOk = true;
-            if (officialSha.Length == 64 && Sha256OfFile(dest) != officialSha) shaOk = false;
-            if (!File.Exists(dest) || !shaOk)
+            if (dlClient == client) dlClient = null;
+            client.Dispose();
+
+            if (e.Cancelled || e.Error != null || closing)
             {
-                try { File.Delete(dest); } catch { }
+                TryDeleteFile(temp);
+                if (closing) return;
                 btnCheck.Enabled = true;
-                btnCheck.Text = "下载 v" + pendingVer;
-                lblUpdate.ForeColor = Theme.Warn;
-                lblUpdate.Text = "下载失败：安装包校验不通过（SHA256 不匹配），请重试或从发布页下载";
+                btnCheck.Text = "下载 v" + version;
+                txtUpdate.ForeColor = Theme.Warn;
+                txtUpdate.Text = e.Cancelled ? "下载已取消。" : "下载失败：" + e.Error.Message;
                 return;
             }
-            lblUpdate.ForeColor = Theme.Ok;
-            lblUpdate.Text = "下载完成，正在启动新版本 v" + pendingVer + " ...";
+
+            if (!File.Exists(temp) || Sha256OfFile(temp) != officialSha)
+            {
+                TryDeleteFile(temp);
+                btnCheck.Enabled = true;
+                btnCheck.Text = "下载 v" + version;
+                txtUpdate.ForeColor = Theme.Warn;
+                txtUpdate.Text = "下载失败：安装包校验不通过（SHA256 不匹配），请重试或从发布页下载";
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(dest)) File.Replace(temp, dest, null);
+                else File.Move(temp, dest);
+            }
+            catch (Exception ex)
+            {
+                TryDeleteFile(temp);
+                btnCheck.Enabled = true;
+                btnCheck.Text = "下载 v" + version;
+                txtUpdate.ForeColor = Theme.Warn;
+                txtUpdate.Text = "下载失败：无法保存已校验的安装包：" + ex.Message;
+                return;
+            }
+
+            txtUpdate.ForeColor = Theme.Ok;
+            txtUpdate.Text = "下载完成，正在启动新版本 v" + version + " ...";
             btnCheck.Text = "启动新版本";
             try
             {
@@ -400,9 +465,21 @@ namespace quickHide
             catch (Exception ex)
             {
                 btnCheck.Enabled = true;
-                lblUpdate.ForeColor = Theme.Warn;
-                lblUpdate.Text = "自动启动未完成：" + ex.Message + "\r\n可手动运行下载好的 " + Path.GetFileName(dest);
+                txtUpdate.ForeColor = Theme.Warn;
+                txtUpdate.Text = "自动启动未完成：" + ex.Message + "\r\n可手动运行下载好的 " + Path.GetFileName(dest);
             }
+        }
+
+        static bool IsValidSha256(string value)
+        {
+            if (value == null || value.Length != 64) return false;
+            foreach (char c in value) if (!Uri.IsHexDigit(c)) return false;
+            return true;
+        }
+
+        static void TryDeleteFile(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
         }
 
         static string Sha256OfFile(string path)
@@ -430,6 +507,10 @@ namespace quickHide
         // 打开关于页即自动检查更新：有新版本时按钮直接变“下载”，不用再手动点
         protected override void OnShown(EventArgs e)
         {
+            // DPI 缩放及父窗口所在屏幕可能与构造时不同，显示前再次约束窗口。
+            Rectangle workArea = Screen.FromControl(this).WorkingArea;
+            Height = Math.Min(Height, workArea.Height - 32);
+            Top = Math.Max(workArea.Top + 16, Math.Min(Top, workArea.Bottom - Height - 16));
             base.OnShown(e);
             Win32.EnableDarkTitleBar(Handle);
             CheckUpdate();
@@ -437,8 +518,14 @@ namespace quickHide
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            closing = true;
+            var client = dlClient;
+            dlClient = null;
+            try { if (client != null) client.CancelAsync(); } catch { }
+            if (client != null) client.Dispose();
+            TryDeleteFile(activeTempFile);
+            activeTempFile = null;
             base.OnFormClosed(e);
-            try { if (dlClient != null) dlClient.CancelAsync(); } catch { }
         }
     }
 

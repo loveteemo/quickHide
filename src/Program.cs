@@ -15,12 +15,10 @@ namespace quickHide
 {
 static class Program
 {
-    public const string Version = "0.1.40";
+    public const string Version = "0.1.65";
     public const string ApiBase = "https://loveteemo.com";
-    // 反馈入口：跳到软件发布详情页
-    public const string FeedbackUrl = "https://loveteemo.com/software/QuickHide";
     // 数据目录（ini/日志/状态文件统一放这里）
-    public const string ReleasePageUrl = ApiBase + "/software";
+    public const string ReleasePageUrl = ApiBase + "/software/QuickHide";
     public const string UpdateApiUrl = ApiBase + "/web/software/latest?app=QuickHide";
     internal static string DataDir;
     [STAThread]
@@ -65,7 +63,12 @@ static class Program
             int selfPid = Process.GetCurrentProcess().Id;
             foreach (Process p in Process.GetProcesses())
             {
-                if (!p.ProcessName.StartsWith("quickHide", StringComparison.OrdinalIgnoreCase) || p.Id == selfPid) continue;
+                // 只接管本程序：精确名 quickHide，或带版本后缀的 quickHide-0.1.x
+                string n = p.ProcessName;
+                if (p.Id == selfPid) { p.Dispose(); continue; }
+                if (!n.Equals("quickHide", StringComparison.OrdinalIgnoreCase)
+                    && !n.StartsWith("quickHide-", StringComparison.OrdinalIgnoreCase))
+                { p.Dispose(); continue; }
                 try
                 {
                     p.Kill();
@@ -83,6 +86,7 @@ static class Program
         if (!mutexOwner) return; // 已有实例在运行
 
         AudioMuter.ResumePendingSuspended();
+        TrimLog(Path.Combine(DataDir, "ui_error.log")); // 收掉历史遗留的超大诊断日志
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -90,8 +94,31 @@ static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         AppDomain.CurrentDomain.UnhandledException += (s, e) => LogUiError(e.ExceptionObject as Exception);
 
+        // 新版接管成功后同步已有自启目标，避免下次登录又运行旧的版本文件。
+        if (!Autorun.Refresh(Application.ExecutablePath))
+            MessageBox.Show("开机自启路径更新失败。请在设置中关闭后重新开启开机自启，避免重启后运行旧版本。",
+                "quickHide", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
         Application.Run(new TrayContext(cfg, engine));
         GC.KeepAlive(instMutex); // 保持 Mutex 到进程退出
+    }
+
+    internal static void WriteRecoveryFile(string path, string text, Encoding encoding)
+    {
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, encoding))
+            {
+                writer.Write(text);
+                writer.Flush();
+                stream.Flush(true);
+            }
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
     internal static void LogUiError(Exception ex)
@@ -103,9 +130,51 @@ static class Program
     {
         try
         {
-            File.AppendAllText(
-                Path.Combine(DataDir, "ui_error.log"),
-                DateTime.Now + "  " + msg + "\r\n\r\n");
+            string path = Path.Combine(DataDir, "ui_error.log");
+            // 诊断日志会被缩放/静音轮询持续写入，必须封顶：
+            // 旧版本没有上限，实测已经长到 111MB，既占盘又拖慢每次追加。
+            if (++logWrites % 200 == 0) TrimLog(path);
+            File.AppendAllText(path, DateTime.Now + "  " + msg + "\r\n\r\n");
+        }
+        catch { }
+    }
+
+    static int logWrites;
+
+    // 超过阈值只保留最后 512KB；启动时也调用一次，把历史遗留的超大日志收掉。
+    // 只读文件尾部字节：整文件读进内存会给启动瞬间造成几百 MB 峰值（实测 111MB 日志 → 375MB 工作集）。
+    internal static void TrimLog(string path, long limitBytes = 4L * 1024 * 1024)
+    {
+        const int keep = 512 * 1024;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length <= limitBytes) return;
+
+            byte[] tail = new byte[keep];
+            int read;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                fs.Seek(-keep, SeekOrigin.End);
+                read = 0;
+                while (read < keep)
+                {
+                    int n = fs.Read(tail, read, keep - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+            }
+
+            // 从完整的一行开始，避免把 UTF-8 字符切断成乱码
+            int start = 0;
+            for (int i = 0; i < read; i++) if (tail[i] == (byte)'\n') { start = i + 1; break; }
+
+            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
+            {
+                byte[] head = Encoding.UTF8.GetBytes("（日志超限，旧内容已截断）\r\n");
+                fs.Write(head, 0, head.Length);
+                fs.Write(tail, start, read - start);
+            }
         }
         catch { }
     }
@@ -128,18 +197,8 @@ static class Program
         try
         {
             string path = RunLogPath;
-            try
-            {
-                var fi = new FileInfo(path);
-                if (fi.Exists && fi.Length > 2 * 1024 * 1024)
-                {
-                    // 超 2MB 只保留最后 512KB，防止无限增长
-                    string all = File.ReadAllText(path);
-                    int cut = all.Length - 512 * 1024;
-                    if (cut > 0) File.WriteAllText(path, "（日志超限，旧内容已截断）\r\n" + all.Substring(cut));
-                }
-            }
-            catch { }
+            // 与 ui_error.log 同一套尾读裁剪，避免整文件读入造成启动峰值
+            TrimLog(path, 2L * 1024 * 1024);
             var sb = new StringBuilder();
             sb.AppendLine();
             sb.AppendLine("========== 启动 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ==========");
@@ -153,6 +212,7 @@ static class Program
             sb.AppendLine("屏幕：" + pm.Width + "x" + pm.Height + "（虚拟桌面 " + vs.Width + "x" + vs.Height + "）");
             sb.AppendLine("管理员权限：" + (IsElevated() ? "是" : "否"));
             sb.AppendLine("隐藏清单：" + string.Join(",", cfg.Processes.ToArray()));
+            sb.AppendLine("进程关键词：" + string.Join(",", cfg.ProcessKeywords.ToArray()) + "  不勾选：" + string.Join(",", cfg.ProcessExclusions.ToArray()));
             sb.AppendLine("热键：隐藏=" + cfg.HideHotkey + "  还原=" + cfg.ShowHotkey + "  缩放=" + cfg.ScaleHotkey + "  模式=" + cfg.ListMode);
             sb.AppendLine("选项：静音=" + (cfg.MuteOnHide ? 1 : 0) + "  暂停=" + (cfg.SuspendOnHide ? 1 : 0) + "  提醒=" + (cfg.RemindOnRebind ? 1 : 0) + "  退出还原=" + (cfg.RestoreOnExit ? 1 : 0));
             File.AppendAllText(path, sb.ToString());
@@ -225,11 +285,20 @@ static class Program
     // 拉取发布服务上的最新版本；失败返回 null（error 为失败原因）
     internal static string FetchLatestVersion(out string date, out string notes, out string error)
     {
+        string sha, fileUrl;
+        string version = FetchLatestVersion(out date, out notes, out error, out sha, out fileUrl);
+        latestSha = sha;
+        latestFileUrl = fileUrl;
+        return version;
+    }
+
+    internal static string FetchLatestVersion(out string date, out string notes, out string error, out string sha, out string fileUrl)
+    {
         date = null;
         notes = null;
         error = null;
-        latestSha = null;
-        latestFileUrl = null;
+        sha = null;
+        fileUrl = null;
         try
         {
             System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
@@ -247,8 +316,8 @@ static class Program
                     {
                         date = Convert.ToString(data["create_time"]);
                         notes = Convert.ToString(data["release_notes"]);
-                        latestSha = Convert.ToString(data.ContainsKey("sha256") ? data["sha256"] : "");
-                        latestFileUrl = Convert.ToString(data.ContainsKey("file_url") ? data["file_url"] : "");
+                        sha = Convert.ToString(data.ContainsKey("sha256") ? data["sha256"] : "");
+                        fileUrl = Convert.ToString(data.ContainsKey("file_url") ? data["file_url"] : "");
                         return Convert.ToString(data["version"]);
                     }
                 }

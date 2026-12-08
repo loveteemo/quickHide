@@ -1,4 +1,6 @@
 // SettingsPanel.cs —— quickHide 工程拆分文件（v1.3.0 起由单文件拆分而来）
+// 布局：按"热键 / 隐藏与还原 / 列表 / 运行"分四组，行内左文字右控件，纵向可滚动，
+// 低分辨率或高缩放下不会把最后几行挤到不可见区域。保存逻辑（防抖自动保存）未改动。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -19,82 +21,271 @@ namespace quickHide
         readonly HotkeyBox hkHide, hkShow, hkScale;
         readonly Label fbHide, fbShow, fbScale; // “设置完成”内联提示（提醒开关关闭时显示）
         readonly System.Windows.Forms.Timer fbTimer = new System.Windows.Forms.Timer { Interval = 2600 };
+        readonly ProcessTagsEditor processTags;
         readonly NumericUpDown numWatch;
         readonly ToggleSwitch swRestore, swAutorun, swHideTaskbar, swShowBg, swMute, swSuspend, swListMode, swRemind;
-        readonly ToolTip tipHelp = new ToolTip();
+        readonly Label lblSaved; // “已自动保存”轻提示：自动保存是隐式行为，需要可见回执
+        readonly System.Windows.Forms.Timer savedTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         // 列表模式切换并保存后触发（主页刷新列表用）
         public Action ModeChanged;
         readonly System.Windows.Forms.Timer autoSave = new System.Windows.Forms.Timer { Interval = 700 };
         // ReloadFromCfg 回填控件时抑制自动保存
         bool loading;
+        // 构造期写入的行号（TableLayoutPanel 行数按需增长）
+        int row;
+        Panel scrollPanel; // 竖向滚动容器（句柄创建后换成深色滚动条）
+        ToolStripDropDown helpPopup;
 
         public SettingsPanel(TrayContext owner)
         {
             this.owner = owner;
             BackColor = Theme.Bg;
             ForeColor = Theme.Fg;
-            Font = new Font("Microsoft YaHei UI", 9F);
+            Font = Theme.FontBody;
 
-            Controls.Add(MkLabel("隐藏热键", 28, 38));
-            hkHide = MkHotkey(90, 34);
-            Controls.Add(hkHide);
-            Controls.Add(MkLabel("还原热键", 288, 38));
-            hkShow = MkHotkey(348, 34);
-            Controls.Add(hkShow);
-            Controls.Add(MkLabel("缩放热键", 548, 38));
-            hkScale = MkHotkey(608, 34);
-            Controls.Add(hkScale);
-            // “提醒”关闭时，换绑成功在对应热键框后面短暂显示“设置完成”
-            fbHide = MkFeedback(206);
-            fbShow = MkFeedback(464);
-            fbScale = MkFeedback(724);
-
-            Controls.Add(MkLabel("监视间隔(ms)", 28, 78));
-            numWatch = new NumericUpDown
+            var root = new TableLayoutPanel
             {
-                Location = new Point(128, 74),
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Theme.Bg,
+                Margin = new Padding(0),
+                Padding = new Padding(0),
+            };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+
+            var scroll = new Panel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                BackColor = Theme.Bg,
+                Padding = new Padding(0),
+            };
+            scrollPanel = scroll;
+            var form = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                BackColor = Theme.Bg,
+                Padding = new Padding(24, 14, 24, 10),
+                Margin = new Padding(0),
+            };
+            form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            form.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            scroll.Controls.Add(form);
+
+            // ---------- 热键 ----------
+            AddSection(form, "热键", true,
+                "点击热键框后直接按组合键录入，离开输入框即生效。支持 Ctrl / Alt / Shift / Win 组合键。");
+            var hotkeyGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Theme.Bg,
+                Margin = new Padding(0, 0, 0, 2),
+            };
+            for (int i = 0; i < 3; i++) hotkeyGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+            hkHide = new HotkeyBox();
+            hkShow = new HotkeyBox();
+            hkScale = new HotkeyBox();
+            fbHide = MkFeedback();
+            fbShow = MkFeedback();
+            fbScale = MkFeedback();
+            hotkeyGrid.Controls.Add(MkHotkeyCell("隐藏热键", hkHide, fbHide, "一键隐藏：按进程/按勾选窗口隐藏"), 0, 0);
+            hotkeyGrid.Controls.Add(MkHotkeyCell("还原热键", hkShow, fbShow, "一键还原：把隐藏的窗口放回原位"), 1, 0);
+            hotkeyGrid.Controls.Add(MkHotkeyCell("缩放热键", hkScale, fbScale, "只缩放不隐藏，比例在进程页双击某行设置"), 2, 0);
+            AddSpan(form, hotkeyGrid);
+            AddDivider(form);
+
+            // ---------- 隐藏与还原 ----------
+            AddSection(form, "隐藏与还原", false);
+            swRestore = AddSwitchRow(form, "退出时自动还原被隐藏的窗口",
+                "退出 quickHide 时自动还原所有被隐藏的窗口，防止忘记还原");
+            swMute = AddSwitchRow(form, "隐藏时自动静音目标进程",
+                "隐藏目标进程时自动将其静音，还原时恢复原音量（个别系统音频组件异常时自动降级为暂停）");
+            swSuspend = AddSwitchRow(form, "隐藏时暂停目标进程",
+                "隐藏时挂起进程：声音/视频停、省 CPU；还原后恢复。网游（DNF/DNFC 等）会自动跳过挂起，避免冻心跳掉线；这类游戏请用「自动静音」或仅隐藏窗口");
+            swHideTaskbar = AddSwitchRow(form, "缩放时隐藏任务栏按钮",
+                "窗口缩放的同时隐藏它的任务栏按钮，还原时恢复");
+            AddDivider(form);
+
+            // ---------- 默认勾选进程 ----------
+            AddSection(form, "默认勾选进程", false,
+                "手动输入：填写进程名中的关键词，如 DNF；进程名包含关键词即匹配，软件尚未运行也可添加。\n\n从运行进程选择：先启动目标软件，再在下拉列表选择并点击添加；按完整进程名匹配。找不到时点击刷新。\n\n两种规则可以同时保留，均不区分大小写，.exe 后缀可省略。手动输入支持逗号或分号分隔；点击标签上的 × 移除。\n\n进程模式下自动勾选，重启后仍保留；按隐藏热键执行隐藏。主列表手动取消的匹配项会显示为“不勾选”标签，移除该标签即可恢复规则匹配。");
+            processTags = new ProcessTagsEditor { Dock = DockStyle.Fill };
+            AddSpan(form, processTags);
+            AddDivider(form);
+
+            // ---------- 列表 ----------
+            AddSection(form, "列表", false);
+            swListMode = AddSwitchRow(form, "窗口模式（可分别设置每个窗口）",
+                "开启后列表按窗口逐个显示（如 Chrome 的多个窗口可分别隐藏/缩放）；关闭则按进程合并显示");
+            swShowBg = AddSwitchRow(form, "进程列表同时显示后台/托盘进程",
+                "列表同时显示没有可见窗口的后台/托盘程序（默认只显示有窗口的软件）");
+            swRemind = AddSwitchRow(form, "操作成功后弹窗提醒",
+                "开启：隐藏/还原/缩放/热键换绑成功后在屏幕右下角弹出提示（默认）。关闭：以上提示全部不再弹出，仅换绑时在热键框后短暂显示“设置完成”");
+            AddDivider(form);
+
+            // ---------- 运行 ----------
+            AddSection(form, "运行", false);
+            swAutorun = AddSwitchRow(form, "开机自启",
+                "登录 Windows 后自动以管理员身份启动 quickHide（计划任务实现，不弹 UAC）");
+            var watchRow = new TableLayoutPanel
+            {
+                ColumnCount = 4,
+                RowCount = 1,
+                Size = new Size(184, 34),
+                Anchor = AnchorStyles.Right,
+                BackColor = Theme.Panel,
+                Padding = new Padding(1),
+                Margin = new Padding(0, 3, 0, 3),
+            };
+            watchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 32));
+            watchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            watchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            watchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 32));
+            watchRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            numWatch = new FlatNumericUpDown
+            {
                 Minimum = 100,
                 Maximum = 5000,
                 Increment = 100,
-                Width = 100,
-                BackColor = Theme.Panel,
-                ForeColor = Theme.Fg,
-                BorderStyle = BorderStyle.FixedSingle,
+                Dock = DockStyle.Fill,
+                AccessibleName = "监视间隔（毫秒）",
+                Margin = new Padding(2, 7, 0, 0),
             };
-            Controls.Add(numWatch);
+            var less = MakeStepButton("−", "减少监视间隔 100 毫秒");
+            var more = MakeStepButton("+", "增加监视间隔 100 毫秒");
+            less.Click += (s, e) => { numWatch.DownButton(); numWatch.Focus(); };
+            more.Click += (s, e) => { numWatch.UpButton(); numWatch.Focus(); };
+            less.Enabled = numWatch.Value > numWatch.Minimum;
+            numWatch.ValueChanged += (s, e) =>
+            {
+                less.Enabled = numWatch.Value > numWatch.Minimum;
+                more.Enabled = numWatch.Value < numWatch.Maximum;
+            };
+            numWatch.Enter += (s, e) =>
+            {
+                watchRow.Invalidate();
+                BeginInvoke((Action)(delegate
+                {
+                    if (!IsDisposed) scroll.ScrollControlIntoView(watchRow);
+                }));
+            };
+            numWatch.Leave += (s, e) => watchRow.Invalidate();
+            watchRow.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, watchRow.ClientRectangle,
+                watchRow.ContainsFocus ? Theme.Accent : Theme.Border, ButtonBorderStyle.Solid);
+            var watchUnit = new Label
+            {
+                Text = "毫秒",
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Theme.FgDim,
+                Font = Theme.FontSmall,
+                Margin = new Padding(5, 0, 8, 0),
+            };
+            watchRow.Controls.Add(less, 0, 0);
+            watchRow.Controls.Add(numWatch, 1, 0);
+            watchRow.Controls.Add(watchUnit, 2, 0);
+            watchRow.Controls.Add(more, 3, 0);
+            const string watchTip = "隐藏期间按该间隔检查是否出现新的目标窗口，并自动补藏。范围为 100–5000 毫秒，数值越小补藏越及时。";
+            AddRow(form, "监视间隔", watchRow, watchTip);
 
-            // 开关区（单列布局：每行 文字 + 开关 + ? 帮助）
-            swRestore = AddSwitchRow("退出时自动还原被隐藏的窗口",
-                "退出 quickHide 时自动还原所有被隐藏的窗口，防止忘记还原", 106);
-            swAutorun = AddSwitchRow("开机自启",
-                "登录 Windows 后自动以管理员身份启动 quickHide（计划任务实现，不弹 UAC）", 136);
-            swHideTaskbar = AddSwitchRow("缩放时隐藏任务栏按钮",
-                "窗口缩放的同时隐藏它的任务栏按钮，还原时恢复", 166);
-            swMute = AddSwitchRow("隐藏时自动静音目标进程",
-                "隐藏目标进程时自动将其静音，还原时恢复原音量（个别系统音频组件异常时自动降级为暂停）", 196);
-            swSuspend = AddSwitchRow("隐藏时暂停目标进程",
-                "隐藏目标进程时挂起它：声音视频彻底停止、不占 CPU，还原时恢复运行（优先级高于静音）", 226);
-            swShowBg = AddSwitchRow("进程列表同时显示后台/托盘进程",
-                "列表同时显示没有可见窗口的后台/托盘程序（默认只显示有窗口的软件）", 256);
-            swListMode = AddSwitchRow("窗口模式（可分别设置每个窗口）",
-                "开启后列表按窗口逐个显示（如 Chrome 的多个窗口可分别隐藏/缩放）；关闭则按进程合并显示", 286);
-            swRemind = AddSwitchRow("操作成功后弹窗提醒",
-                "开启：隐藏/还原/缩放/热键换绑成功后在屏幕右下角弹出提示（默认）。关闭：以上提示全部不再弹出，仅换绑时在热键框后短暂显示“设置完成”", 316);
+            // ---------- 底部：自动保存回执 ----------
+            var footer = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Theme.Bg,
+                Padding = new Padding(24, 0, 18, 0),
+                Margin = new Padding(0),
+            };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var footHint = new Label
+            {
+                Text = "修改后自动保存并即时生效，无需点保存",
+                AutoSize = true,
+                ForeColor = Theme.FgDim,
+                Font = Theme.FontSmall,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(0),
+            };
+            lblSaved = new Label
+            {
+                Text = "✓ 已自动保存",
+                AutoSize = true,
+                ForeColor = Theme.Ok,
+                Font = Theme.FontSmall,
+                Anchor = AnchorStyles.Right,
+                Visible = false,
+                Margin = new Padding(0),
+            };
+            footer.Controls.Add(footHint, 0, 0);
+            footer.Controls.Add(lblSaved, 1, 0);
+
+            root.Controls.Add(scroll, 0, 0);
+            root.Controls.Add(footer, 0, 1);
+            Controls.Add(root);
 
             // 修改后自动保存（防抖）：开关/热键/监视间隔任一变化，0.7 秒后写盘并立即生效
+            processTags.ProcessesChanged += (s, e) =>
+            {
+                if (loading) return;
+                owner.cfg.Processes = processTags.Processes;
+                owner.cfg.ProcessKeywords = processTags.ProcessKeywords;
+                owner.cfg.ProcessExclusions = processTags.ProcessExclusions;
+                owner.cfg.ProcessInputMode = processTags.InputMode;
+                QueueAutoSave();
+                if (ModeChanged != null) ModeChanged();
+            };
+            VisibleChanged += (s, e) =>
+            {
+                if (Visible) processTags.SetProcesses(owner.cfg.Processes, owner.cfg.ProcessKeywords, owner.cfg.ProcessExclusions, owner.cfg.ProcessInputMode);
+            };
             swRestore.CheckedChanged += (s, e) => QueueAutoSave();
             swAutorun.CheckedChanged += (s, e) => QueueAutoSave();
             swHideTaskbar.CheckedChanged += (s, e) => QueueAutoSave();
             swShowBg.CheckedChanged += (s, e) => QueueAutoSave();
             swListMode.CheckedChanged += (s, e) =>
             {
+                if (loading) return;
                 // 立即写入内存配置（列表刷新需要读到新模式），持久化由防抖自动保存完成
                 owner.cfg.ListMode = swListMode.Checked ? "window" : "process";
                 QueueAutoSave();
                 if (ModeChanged != null) ModeChanged();
             };
-            swMute.CheckedChanged += (s, e) => QueueAutoSave();
-            swSuspend.CheckedChanged += (s, e) => QueueAutoSave();
+            swMute.CheckedChanged += (s, e) =>
+            {
+                if (loading) return;
+                if (swMute.Checked && swSuspend.Checked)
+                {
+                    loading = true;
+                    try { swSuspend.Checked = false; }
+                    finally { loading = false; }
+                }
+                QueueAutoSave();
+            };
+            swSuspend.CheckedChanged += (s, e) =>
+            {
+                if (loading) return;
+                if (swSuspend.Checked && swMute.Checked)
+                {
+                    loading = true;
+                    try { swMute.Checked = false; }
+                    finally { loading = false; }
+                }
+                QueueAutoSave();
+            };
             swRemind.CheckedChanged += (s, e) => QueueAutoSave();
             numWatch.ValueChanged += (s, e) => QueueAutoSave();
             fbTimer.Tick += (s, e) =>
@@ -102,6 +293,7 @@ namespace quickHide
                 fbTimer.Stop();
                 fbHide.Visible = fbShow.Visible = fbScale.Visible = false;
             };
+            savedTimer.Tick += (s, e) => { savedTimer.Stop(); lblSaved.Visible = false; };
             owner.HotkeysRebound = OnHotkeysRebound;
             hkHide.ComboChanged += (s, e) => QueueAutoSave();
             hkShow.ComboChanged += (s, e) => QueueAutoSave();
@@ -114,6 +306,245 @@ namespace quickHide
             Application.AddMessageFilter(this); // 录入热键时全局监听“点击了框外”
 
             ReloadFromCfg();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (scrollPanel != null) Win32.EnableDarkScrollbars(scrollPanel.Handle);
+        }
+
+        // ---------- 布局小工具 ----------
+
+        void EnsureRow(TableLayoutPanel form)
+        {
+            while (form.RowCount <= row)
+            {
+                form.RowCount = row + 1;
+                form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            }
+        }
+
+        void AddSpan(TableLayoutPanel form, Control c)
+        {
+            EnsureRow(form);
+            form.Controls.Add(c, 0, row);
+            form.SetColumnSpan(c, form.ColumnCount);
+            row++;
+        }
+
+        // 分组标题（首块不留顶部间距）
+        void AddSection(TableLayoutPanel form, string title, bool first, string tip = null)
+        {
+            var head = Theme.MakeSectionLabel(title);
+            head.Margin = new Padding(0);
+            var caption = WithHelp(head, tip);
+            caption.Margin = new Padding(2, first ? 2 : 4, 0, 8);
+            AddSpan(form, caption);
+        }
+
+        Control WithHelp(Label label, string tip)
+        {
+            if (string.IsNullOrEmpty(tip)) return label;
+            var caption = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(0),
+            };
+            label.Anchor = AnchorStyles.Left;
+            var help = new Button
+            {
+                Text = "",
+                AccessibleName = label.Text + "说明",
+                AccessibleDescription = "点击查看说明，按 Esc 或点击外部关闭",
+                AutoSize = false,
+                Size = new Size(18, 18),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Theme.Bg,
+                ForeColor = Theme.FgDim,
+                Font = Theme.FontSmall,
+                Cursor = Cursors.Hand,
+                Margin = new Padding(5, 0, 0, 0),
+                Padding = new Padding(0),
+                Anchor = AnchorStyles.Left,
+                UseVisualStyleBackColor = false,
+            };
+            help.FlatAppearance.BorderSize = 0;
+            help.FlatAppearance.MouseOverBackColor = Theme.Btn;
+            help.FlatAppearance.MouseDownBackColor = Theme.Panel;
+            help.Paint += DrawHelpGlyph;
+            help.Click += (s, e) => ShowHelp(help, tip);
+            caption.Controls.Add(label);
+            caption.Controls.Add(help);
+            return caption;
+        }
+
+        void DrawHelpGlyph(object sender, PaintEventArgs e)
+        {
+            var button = (Control)sender;
+            float diameter = Math.Min(button.ClientSize.Width, button.ClientSize.Height) * 0.62f;
+            float centerX = button.ClientSize.Width / 2f;
+            float centerY = button.ClientSize.Height / 2f;
+            float radius = diameter / 2f;
+            float dot = diameter * 0.15f;
+            var bounds = new RectangleF(centerX - radius, centerY - radius, diameter, diameter);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Theme.FgDim, Math.Max(1f, diameter * 0.1f)))
+            using (var brush = new SolidBrush(Theme.FgDim))
+            {
+                e.Graphics.DrawEllipse(pen, bounds);
+                e.Graphics.FillEllipse(brush, centerX - dot / 2f, centerY - diameter * 0.22f - dot / 2f, dot, dot);
+                e.Graphics.DrawLine(pen, centerX, centerY - diameter * 0.07f, centerX, centerY + diameter * 0.31f);
+            }
+        }
+
+        void ShowHelp(Control anchor, string text)
+        {
+            if (helpPopup != null) helpPopup.Dispose();
+            var content = new Label
+            {
+                Text = text,
+                AutoSize = true,
+                MaximumSize = new Size(340, 0),
+                Padding = new Padding(12),
+                Margin = new Padding(0),
+                BackColor = Theme.Panel,
+                ForeColor = Theme.Fg,
+                Font = Theme.FontBody,
+                UseMnemonic = false,
+            };
+            var host = new ToolStripControlHost(content)
+            {
+                AutoSize = true,
+                Margin = new Padding(0),
+                Padding = new Padding(0),
+            };
+            helpPopup = new ToolStripDropDown
+            {
+                AutoClose = true,
+                BackColor = Theme.Border,
+                Padding = new Padding(1),
+                Margin = new Padding(0),
+                DropShadowEnabled = true,
+            };
+            helpPopup.Items.Add(host);
+            helpPopup.Show(anchor, new Point(0, anchor.Height + 4));
+        }
+
+        // 区块之间的分隔线
+        void AddDivider(TableLayoutPanel form)
+        {
+            var line = new Panel
+            {
+                Height = 1,
+                Dock = DockStyle.Top,
+                BackColor = Theme.Border,
+                Margin = new Padding(2, 10, 2, 12),
+            };
+            AddSpan(form, line);
+        }
+
+        // 一行：设置名称与按需查看的说明，右侧控件对齐。
+        void AddRow(TableLayoutPanel form, string text, Control right, string tip)
+        {
+            var lbl = new Label
+            {
+                Text = text,
+                AutoSize = true,
+                ForeColor = Theme.Fg,
+                Margin = new Padding(0),
+            };
+            var caption = WithHelp(lbl, tip);
+            caption.Margin = new Padding(2, 8, 14, 8);
+            right.Anchor = AnchorStyles.Right;
+            EnsureRow(form);
+            form.Controls.Add(caption, 0, row);
+            form.Controls.Add(right, 1, row);
+            row++;
+        }
+
+        Button MakeStepButton(string text, string accessibleName)
+        {
+            var button = Theme.MakeButton(text, false);
+            button.AutoSize = false;
+            button.MinimumSize = Size.Empty;
+            button.Dock = DockStyle.Fill;
+            button.Padding = new Padding(0);
+            button.Margin = new Padding(0);
+            button.BackColor = Theme.Panel;
+            button.FlatAppearance.BorderSize = 0;
+            button.AccessibleName = accessibleName;
+            button.TabStop = false;
+            button.CausesValidation = false;
+            return button;
+        }
+
+        ToggleSwitch AddSwitchRow(TableLayoutPanel form, string text, string tip)
+        {
+            var sw = new ToggleSwitch { AccessibleName = text, Margin = new Padding(0, 2, 0, 2) };
+            AddRow(form, text, sw, tip);
+            return sw;
+        }
+
+        // 热键列：标题 + 输入框 + “设置完成”内联提示
+        Control MkHotkeyCell(string title, HotkeyBox box, Label feedback, string tip)
+        {
+            var col = new TableLayoutPanel
+            {
+                ColumnCount = 1,
+                RowCount = 2,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill,
+                BackColor = Theme.Bg,
+                Margin = new Padding(0, 0, 12, 0),
+            };
+            col.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            col.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            col.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            var lbl = new Label
+            {
+                Text = title,
+                AutoSize = true,
+                ForeColor = Theme.FgDim,
+                Font = Theme.FontSmall,
+                Margin = new Padding(0),
+            };
+            var caption = WithHelp(lbl, tip);
+            caption.Margin = new Padding(2, 0, 0, 5);
+            var line = new FlowLayoutPanel
+            {
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                BackColor = Theme.Bg,
+                Margin = new Padding(0),
+            };
+            box.Width = 140;
+            box.Margin = new Padding(0, 0, 8, 0);
+            feedback.Margin = new Padding(0, 5, 0, 0);
+            line.Controls.Add(box);
+            line.Controls.Add(feedback);
+            col.Controls.Add(caption, 0, 0);
+            col.Controls.Add(line, 0, 1);
+            return col;
+        }
+
+        Label MkFeedback()
+        {
+            return new Label
+            {
+                Text = "设置完成",
+                AutoSize = true,
+                ForeColor = Theme.Ok,
+                Font = Theme.FontSmall,
+                Visible = false,
+                Margin = new Padding(0),
+            };
         }
 
         const int WM_LBUTTONDOWN = 0x0201;
@@ -177,7 +608,11 @@ namespace quickHide
             bool c1 = hkHide.CommitPending();
             bool c2 = hkShow.CommitPending();
             bool c3 = hkScale.CommitPending();
-            if (c1 || c2 || c3) SaveNow();
+            if (c1 || c2 || c3 || autoSave.Enabled)
+            {
+                autoSave.Stop();
+                SaveNow();
+            }
         }
 
         // “提醒”开关关闭时：换绑成功在对应热键框后显示“设置完成”（开启则 TrayContext 已弹 toast）
@@ -193,13 +628,6 @@ namespace quickHide
             fbTimer.Start();
         }
 
-        Label MkFeedback(int x)
-        {
-            var l = new Label { Text = "设置完成", AutoSize = true, ForeColor = Theme.Ok, Visible = false, Location = new Point(x, 42) };
-            Controls.Add(l);
-            return l;
-        }
-
         // 关窗/销毁时若仍在录入态，确保全局热键恢复
         protected override void Dispose(bool disposing)
         {
@@ -207,6 +635,9 @@ namespace quickHide
             {
                 Application.RemoveMessageFilter(this);
                 fbTimer.Dispose();
+                savedTimer.Dispose();
+                autoSave.Dispose();
+                if (helpPopup != null) helpPopup.Dispose();
                 owner.ResumeHotkeys();
             }
             base.Dispose(disposing);
@@ -217,6 +648,14 @@ namespace quickHide
             if (loading) return;
             autoSave.Stop();
             autoSave.Start();
+        }
+
+        void ShowSavedReceipt()
+        {
+            if (IsDisposed) return;
+            lblSaved.Visible = true;
+            savedTimer.Stop();
+            savedTimer.Start();
         }
 
         // 自动保存：写盘 + 重载生效；热键非法时弹窗并回滚显示
@@ -248,37 +687,7 @@ namespace quickHide
             owner.SyncCfgMTime();
             bool ok = owner.ApplyReload(null);
             if (!ok) ReloadFromCfg(); // 热键注册失败已回退，控件对齐实际生效值
-        }
-
-        Label MkLabel(string text, int x, int y)
-        {
-            return new Label { Text = text, AutoSize = true, ForeColor = Theme.FgDim, Location = new Point(x, y + 4) };
-        }
-
-        HotkeyBox MkHotkey(int x, int y)
-        {
-            var hk = new HotkeyBox { Location = new Point(x, y) };
-            return hk;
-        }
-
-        // 开关行：文字标签 + 滑动开关 + ? 帮助图标（悬浮显示详情）
-        ToggleSwitch AddSwitchRow(string text, string tip, int y)
-        {
-            Controls.Add(MkLabel(text, 28, y));
-            var sw = new ToggleSwitch { Location = new Point(280, y + 3) };
-            Controls.Add(sw);
-            var q = new Label
-            {
-                Text = "?",
-                AutoSize = true,
-                ForeColor = Theme.Accent,
-                Cursor = Cursors.Hand,
-                Location = new Point(322, y + 6),
-                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
-            };
-            tipHelp.SetToolTip(q, tip);
-            Controls.Add(q);
-            return sw;
+            ShowSavedReceipt();
         }
 
         public void ReloadFromCfg()
@@ -286,6 +695,7 @@ namespace quickHide
             loading = true;
             try
             {
+                processTags.SetProcesses(owner.cfg.Processes, owner.cfg.ProcessKeywords, owner.cfg.ProcessExclusions, owner.cfg.ProcessInputMode);
                 hkHide.Combo = owner.cfg.HideHotkey;
                 hkShow.Combo = owner.cfg.ShowHotkey;
                 hkScale.Combo = owner.cfg.ScaleHotkey;
@@ -318,18 +728,32 @@ namespace quickHide
 
         public void WriteToCfg()
         {
+            // 落盘前从标签编辑器再同步一遍，避免只改开关时沿用被列表刷新误清空的内存清单
+            owner.cfg.Processes = processTags.Processes;
+            owner.cfg.ProcessKeywords = processTags.ProcessKeywords;
+            owner.cfg.ProcessExclusions = processTags.ProcessExclusions;
+            owner.cfg.ProcessInputMode = processTags.InputMode;
             owner.cfg.HideHotkey = hkHide.Combo;
             owner.cfg.ShowHotkey = hkShow.Combo;
             owner.cfg.ScaleHotkey = hkScale.Combo;
             owner.cfg.WatchIntervalMs = (int)numWatch.Value;
             owner.cfg.RestoreOnExit = swRestore.Checked;
             owner.cfg.HideTaskbarWhenScaled = swHideTaskbar.Checked;
-            owner.cfg.MuteOnHide = swMute.Checked;
+            // 暂停与静音互斥：暂停优先
             owner.cfg.SuspendOnHide = swSuspend.Checked;
+            owner.cfg.MuteOnHide = swSuspend.Checked ? false : swMute.Checked;
             owner.cfg.ShowBackgroundProcs = swShowBg.Checked;
             owner.cfg.ListMode = swListMode.Checked ? "window" : "process";
             owner.cfg.RemindOnRebind = swRemind.Checked;
-            TrayContext.SetAutorunRegistry(swAutorun.Checked);
+            if (swAutorun.Checked != TrayContext.AutorunEnabled() &&
+                !TrayContext.SetAutorunRegistry(swAutorun.Checked))
+            {
+                loading = true;
+                try { swAutorun.Checked = TrayContext.AutorunEnabled(); }
+                finally { loading = false; }
+                MessageBox.Show(this, "开机自启设置失败，请重试。", "quickHide",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
     }
 }

@@ -7,14 +7,21 @@ using System.Windows.Forms;
 
 namespace quickHide
 {
+    // 提示类别：决定左侧色条颜色（成功=绿、常规=蓝、受阻=琥珀）
+    enum ToastKind { Info, Ok, Warn }
+
     class ToastWindow : Form
     {
-        const int LifeMs = 2200;   // 完整显示时长
+        const int LifeMs = 2400;   // 完整显示时长
         const int FadeStepMs = 70; // 淡出步进间隔
+        const int StripeW = 4;     // 左侧色条宽度
+        const int PadX = 16;       // 文本左右留白
 
         static ToastWindow current; // 连续提示时替换前一个
 
         readonly Action onClick;
+        readonly ToastKind kind;
+        bool clicked;
         readonly Timer life = new Timer { Interval = LifeMs };
         readonly Timer fade = new Timer { Interval = FadeStepMs };
         readonly Font textFont;
@@ -22,15 +29,21 @@ namespace quickHide
         // UI 线程调用（TrayContext.ShowToast 已做 marshaling）
         public static void Show(string text, Action click)
         {
+            Show(text, click, ToastKind.Info);
+        }
+
+        public static void Show(string text, Action click, ToastKind kind)
+        {
             if (current != null) { try { current.Close(); } catch { } current = null; }
             if (string.IsNullOrEmpty(text)) return;
-            current = new ToastWindow(text, click);
+            current = new ToastWindow(text, click, kind);
             current.Show();
         }
 
-        ToastWindow(string text, Action click)
+        ToastWindow(string text, Action click, ToastKind kind)
         {
             onClick = click;
+            this.kind = kind;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
@@ -42,9 +55,10 @@ namespace quickHide
             // 字体挂在字段上，OnFormClosed 才释放——Label 绘制时不能拿着已释放的 Font
             // （曾因 using 提前 dispose 导致首次绘制抛 GDI+ 异常，整窗变 DWM 红叉占位图）
             textFont = new Font("Microsoft YaHei UI", 9.5F);
-            Size constrained = TextRenderer.MeasureText(text, textFont, new Size(430, int.MaxValue), TextFormatFlags.WordBreak);
-            int w = Math.Min(constrained.Width + 30, 460);
-            int h = constrained.Height + 20;
+            Size constrained = TextRenderer.MeasureText(text, textFont,
+                new Size(420, int.MaxValue), TextFormatFlags.WordBreak);
+            int w = Math.Min(constrained.Width + StripeW + PadX + 18, 460);
+            int h = Math.Max(44, constrained.Height + 22);
             var lbl = new Label
             {
                 Text = text,
@@ -53,8 +67,9 @@ namespace quickHide
                 BackColor = Theme.Panel,
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Bounds = new Rectangle(14, 0, w - 20, h),
+                Bounds = new Rectangle(StripeW + PadX, 0, w - StripeW - PadX - 10, h),
             };
+            lbl.Click += (s, e) => HandleClick();
             Controls.Add(lbl);
             Size = new Size(w, h);
 
@@ -69,6 +84,16 @@ namespace quickHide
                 if (alpha <= 15) { Close(); return; }
                 SetAlpha();
             };
+        }
+
+        Color StripeColor
+        {
+            get
+            {
+                if (kind == ToastKind.Ok) return Theme.Ok;
+                if (kind == ToastKind.Warn) return Theme.Warn;
+                return Theme.Accent;
+            }
         }
 
         // 不激活窗口地显示
@@ -92,13 +117,23 @@ namespace quickHide
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using (var p = new Pen(Theme.Accent))
-                e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            using (var pen = new Pen(Theme.Border))
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            // 左侧 4px 色条：一眼分清是"成功回执"还是"受阻提示"
+            using (var b = new SolidBrush(StripeColor))
+                e.Graphics.FillRectangle(b, 0, 0, StripeW, Height);
         }
 
         protected override void OnClick(EventArgs e)
         {
             base.OnClick(e);
+            HandleClick();
+        }
+
+        void HandleClick()
+        {
+            if (clicked || IsDisposed || Disposing) return;
+            clicked = true;
             Close();
             if (onClick != null) onClick();
         }

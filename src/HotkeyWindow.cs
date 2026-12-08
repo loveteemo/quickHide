@@ -20,6 +20,7 @@ namespace quickHide
 
         public HotkeyWindow()
         {
+            Icon = Theme.AppIconLarge;
             ShowInTaskbar = false;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
