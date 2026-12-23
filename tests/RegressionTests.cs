@@ -994,6 +994,7 @@ internal static class RegressionTests
         c.WatchIntervalMs = 750; c.RestoreOnExit = false; c.HideTaskbarWhenScaled = true;
         c.MuteOnHide = false; c.ShowBackgroundProcs = true; c.SuspendOnHide = true;
         c.ListMode = "window"; c.RemindOnRebind = false;
+        c.AutoCleanMem = true; c.AutoCleanMemPercent = 70; c.MemMonitor = false; c.HideMemTray = true;
         c.Scale["target"] = 50; c.Scale["other"] = 100;
         Config.WriteCurrent(c, c.Path);
         var loaded = Config.Load(c.Path);
@@ -1007,6 +1008,9 @@ internal static class RegressionTests
             && loaded.ShowBackgroundProcs && loaded.SuspendOnHide && !loaded.RemindOnRebind,
             "All option flags survive save/load");
         Equal("window", loaded.ListMode, "Window mode saved");
+        Check(loaded.AutoCleanMem, "Auto memory clean flag saved");
+        Check(!loaded.MemMonitor && loaded.HideMemTray, "Memory monitor and tray icon flags saved");
+        Equal(70, loaded.AutoCleanMemPercent, "Auto memory clean threshold saved");
         Equal(50, loaded.GetScale("target"), "Custom scale saved");
         Equal(100, loaded.GetScale("other"), "100 percent defaults after omitted entry");
         Check(!loaded.Scale.ContainsKey("other"), "100 percent need not be persisted");

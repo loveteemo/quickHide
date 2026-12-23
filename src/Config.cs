@@ -32,6 +32,10 @@ public class Config
     public bool SuspendOnHide = false; // 隐藏时暂停目标进程（声音视频全停，还原恢复；比静音更彻底）
     public string ListMode = "process"; // 列表粒度：process=按进程 / window=按窗口（可分别设置每个窗口）
     public bool RemindOnRebind = true; // 热键换绑成功后弹窗提醒（关闭则在热键框后显示“设置完成”）
+    public bool MemMonitor = true; // 内存监听：定时读取占用（数字图标、自动清理都依赖它）
+    public bool HideMemTray = false; // 隐藏任务栏的内存数字图标
+    public bool AutoCleanMem = false; // 内存占用超过阈值时自动清理
+    public int AutoCleanMemPercent = 85; // 自动清理阈值（50-95%）
     public DateTime MTime; // 配置文件最后修改时间（自动重载检测用）
     public string Path;
     public int GetScale(string normProc)
@@ -84,10 +88,15 @@ public class Config
                     else if (key == "suspendonhide") c.SuspendOnHide = val != "0";
                     else if (key == "listmode") c.ListMode = (val == "window") ? "window" : "process";
                     else if (key == "remindonrebind" || key == "remidonrebind") c.RemindOnRebind = val != "0";
+                    else if (key == "memmonitor") c.MemMonitor = val != "0";
+                    else if (key == "hidememtray") c.HideMemTray = val != "0";
+                    else if (key == "autocleanmem") c.AutoCleanMem = val != "0";
+                    else if (key == "autocleanmempercent") int.TryParse(val, out c.AutoCleanMemPercent);
                     break;
             }
         }
         if (c.WatchIntervalMs < 100) c.WatchIntervalMs = 100;
+        c.AutoCleanMemPercent = Math.Max(50, Math.Min(95, c.AutoCleanMemPercent));
         // 暂停与静音互斥：同时开时只保留暂停
         if (c.SuspendOnHide) c.MuteOnHide = false;
         // 内置默认：始终自动附带 DNF 外置聊天窗口（无需在配置中单独列出）
@@ -175,7 +184,14 @@ public class Config
             "ShowBackgroundProcs=" + (c.ShowBackgroundProcs ? "1" : "0") + "\r\n" +
             "SuspendOnHide=" + (c.SuspendOnHide ? "1" : "0") + "\r\n" +
             "ListMode=" + (c.ListMode == "window" ? "window" : "process") + "\r\n" +
-            "RemindOnRebind=" + (c.RemindOnRebind ? "1" : "0") + "\r\n";
+            "RemindOnRebind=" + (c.RemindOnRebind ? "1" : "0") + "\r\n" +
+"# 内存监听（1=开 0=关）；关闭后不显示数字图标、不自动清理，仍可手动清理\r\n" +
+            "MemMonitor=" + (c.MemMonitor ? "1" : "0") + "\r\n" +
+"# 隐藏任务栏的内存数字图标（1=隐藏 0=显示）\r\n" +
+            "HideMemTray=" + (c.HideMemTray ? "1" : "0") + "\r\n" +
+"# 内存占用超过 AutoCleanMemPercent% 时自动清理内存（1=是 0=否）\r\n" +
+            "AutoCleanMem=" + (c.AutoCleanMem ? "1" : "0") + "\r\n" +
+            "AutoCleanMemPercent=" + c.AutoCleanMemPercent + "\r\n";
         var scaleLines = new StringBuilder();
         foreach (KeyValuePair<string, int> kv in c.Scale)
         {

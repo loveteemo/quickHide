@@ -15,7 +15,10 @@ namespace quickHide
 {
 static class Program
 {
-    public const string Version = "0.1.65";
+    public const string Version = "0.1.70";
+    internal const string SingleInstanceMutexName = @"Local\quickHide_SingleInstance";
+    internal const string ShowHomeEventName = @"Local\quickHide_ShowHome";
+    internal static EventWaitHandle ShowHomeEvent;
     public const string ApiBase = "https://loveteemo.com";
     // 数据目录（ini/日志/状态文件统一放这里）
     public const string ReleasePageUrl = ApiBase + "/software/QuickHide";
@@ -56,34 +59,24 @@ static class Program
             return;
         }
 
+        // 同版本再次启动（任务栏固定图标等）只唤起已有主页，避免杀进程冷启动拖慢 2–3 秒。
+        // 仅当本进程版本更新时才走下面的接管。
+        if (TryActivateRunningGui()) return;
+
         // 升级即接管：先结束正在运行的旧实例（quickHide* 前缀匹配，含版本后缀命名），
         // WaitForExit 确保旧实例的热键/Mutex 已释放，再由本实例拿锁接管。
-        try
-        {
-            int selfPid = Process.GetCurrentProcess().Id;
-            foreach (Process p in Process.GetProcesses())
-            {
-                // 只接管本程序：精确名 quickHide，或带版本后缀的 quickHide-0.1.x
-                string n = p.ProcessName;
-                if (p.Id == selfPid) { p.Dispose(); continue; }
-                if (!n.Equals("quickHide", StringComparison.OrdinalIgnoreCase)
-                    && !n.StartsWith("quickHide-", StringComparison.OrdinalIgnoreCase))
-                { p.Dispose(); continue; }
-                try
-                {
-                    p.Kill();
-                    p.WaitForExit(1500);
-                }
-                catch { }
-                p.Dispose();
-            }
-        }
-        catch { }
+        KillOtherQuickHideInstances();
 
         // 单实例锁（旧实例已退出，正常必然拿到；拿不到说明有杀不掉的实例，直接退出不重复运行）
         bool mutexOwner;
-        var instMutex = new Mutex(true, "Local\\quickHide_SingleInstance", out mutexOwner);
-        if (!mutexOwner) return; // 已有实例在运行
+        var instMutex = new Mutex(true, SingleInstanceMutexName, out mutexOwner);
+        if (!mutexOwner)
+        {
+            TryActivateRunningGui();
+            return;
+        }
+
+        ShowHomeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowHomeEventName);
 
         AudioMuter.ResumePendingSuspended();
         TrimLog(Path.Combine(DataDir, "ui_error.log")); // 收掉历史遗留的超大诊断日志
@@ -94,14 +87,127 @@ static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         AppDomain.CurrentDomain.UnhandledException += (s, e) => LogUiError(e.ExceptionObject as Exception);
 
-        // 新版接管成功后同步已有自启目标，避免下次登录又运行旧的版本文件。
-        if (!Autorun.Refresh(Application.ExecutablePath))
-            MessageBox.Show("开机自启路径更新失败。请在设置中关闭后重新开启开机自启，避免重启后运行旧版本。",
-                "quickHide", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-
         Application.Run(new TrayContext(cfg, engine));
         GC.KeepAlive(instMutex); // 保持 Mutex 到进程退出
+        GC.KeepAlive(ShowHomeEvent);
     }
+
+    static void KillOtherQuickHideInstances()
+    {
+        try
+        {
+            int selfPid = Process.GetCurrentProcess().Id;
+            foreach (Process p in Process.GetProcesses())
+            {
+                string n = p.ProcessName;
+                if (p.Id == selfPid) { p.Dispose(); continue; }
+                if (!IsQuickHideProcessName(n)) { p.Dispose(); continue; }
+                try
+                {
+                    p.Kill();
+                    p.WaitForExit(1500);
+                }
+                catch { }
+                p.Dispose();
+            }
+        }
+        catch { }
+    }
+
+    static bool IsQuickHideProcessName(string name)
+    {
+        return name.Equals("quickHide", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("quickHide-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool SingleInstanceMutexExists()
+    {
+        try
+        {
+            using (Mutex.OpenExisting(SingleInstanceMutexName)) return true;
+        }
+        catch (WaitHandleCannotBeOpenedException) { return false; }
+        catch (UnauthorizedAccessException) { return true; }
+        catch { return false; }
+    }
+
+    // 已有更新或同版本实例时返回 false，由调用方唤起；仅本进程版本更高才接管。
+    internal static bool ShouldTakeOverRunningInstance()
+    {
+        string newest = null;
+        bool any = false;
+        int selfPid = Process.GetCurrentProcess().Id;
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id == selfPid) continue;
+                if (!IsQuickHideProcessName(p.ProcessName)) continue;
+                any = true;
+                string ver = VersionFromProcess(p);
+                if (ver != null && (newest == null || CompareVersion(ver, newest) > 0)) newest = ver;
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        if (!any) return true;
+        if (newest == null) return false;
+        return CompareVersion(Version, newest) > 0;
+    }
+
+    static string VersionFromProcess(Process p)
+    {
+        string n = p.ProcessName ?? "";
+        if (n.StartsWith("quickHide-", StringComparison.OrdinalIgnoreCase) && n.Length > 10)
+            return n.Substring(10);
+        try
+        {
+            var vi = FileVersionInfo.GetVersionInfo(p.MainModule.FileName);
+            if (!string.IsNullOrEmpty(vi.ProductVersion)) return vi.ProductVersion.Trim();
+            if (!string.IsNullOrEmpty(vi.FileVersion)) return vi.FileVersion.Trim();
+        }
+        catch { }
+        return null;
+    }
+
+    static int FindRunningQuickHidePid()
+    {
+        int selfPid = Process.GetCurrentProcess().Id;
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id != selfPid && IsQuickHideProcessName(p.ProcessName)) return p.Id;
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return 0;
+    }
+
+    internal static bool TryActivateRunningGui()
+    {
+        if (!SingleInstanceMutexExists()) return false;
+        if (ShouldTakeOverRunningInstance()) return false;
+        int pid = FindRunningQuickHidePid();
+        if (pid > 0) AllowSetForegroundWindow(pid);
+        for (int i = 0; i < 40; i++)
+        {
+            try
+            {
+                using (var ev = EventWaitHandle.OpenExisting(ShowHomeEventName))
+                {
+                    ev.Set();
+                    return true;
+                }
+            }
+            catch { Thread.Sleep(50); }
+        }
+        return false; // 旧版没有唤起事件，交给接管逻辑
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int dwProcessId);
 
     internal static void WriteRecoveryFile(string path, string text, Encoding encoding)
     {

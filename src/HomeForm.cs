@@ -24,6 +24,7 @@ namespace quickHide
         readonly ProcessPanel processPanel;
         readonly SettingsPanel settingsPanel;
         readonly Label lblDot, lblState, lblHints;
+        readonly LinkLabel lblMem;
 
         public HomeForm(TrayContext owner)
         {
@@ -174,6 +175,13 @@ namespace quickHide
             };
             stateRow.Controls.Add(lblDot);
             stateRow.Controls.Add(lblState);
+            lblMem = Theme.MakeLink("");
+            lblMem.LinkColor = Theme.FgDim;
+            lblMem.Margin = new Padding(14, 2, 0, 0);
+            lblMem.LinkClicked += (s, e) => owner.CleanMemory(false);
+            stateRow.Controls.Add(lblMem);
+            int memLoad; ulong memAvail;
+            UpdateMemory(owner.cfg.MemMonitor && MemoryCleaner.TryGetUsage(out memLoad, out memAvail) ? memLoad : -1);
 
             lblHints = new Label
             {
@@ -209,7 +217,16 @@ namespace quickHide
             settingsPanel = new SettingsPanel(owner) { Dock = DockStyle.Fill };
             settingsPanel.ModeChanged = () => processPanel.ReloadView();
             // 关窗时补交仍在录入框里未失焦的热键改动（点 X 关窗不会触发 LostFocus）
-            FormClosing += (s, e) => settingsPanel.FlushPendingEdits();
+            // 点 X 只隐藏到托盘，再次从任务栏/托盘打开时不必重建整个主页。
+            FormClosing += (s, e) =>
+            {
+                settingsPanel.FlushPendingEdits();
+                if (!owner.Exiting && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
             // 点击本程序以外的窗口 → 结束热键录入态（取消高亮 + 提交换绑）
             Deactivate += (s, e) => settingsPanel.EndAllRecording();
 
@@ -242,6 +259,10 @@ namespace quickHide
             {
                 if (!IsDisposed && IsHandleCreated) ApplyWindowIcons();
             });
+            BeginInvoke((Action)delegate
+            {
+                if (!IsDisposed && !settingsPanel.Visible) CreateHandlesDeep(settingsPanel);
+            });
         }
 
         void ApplyWindowIcons()
@@ -262,13 +283,42 @@ namespace quickHide
 
         void SelectPage(bool showSettings)
         {
-            processPanel.Visible = !showSettings;
-            settingsPanel.Visible = showSettings;
-            if (showSettings) settingsPanel.BringToFront();
-            else processPanel.BringToFront();
+            // 切换期间冻结重绘，换完一次性画出，避免中间态（半个页面/浅色底）闪到屏幕上
+            bool freeze = pageHost.IsHandleCreated;
+            if (freeze) SendMessage(pageHost.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                processPanel.Visible = !showSettings;
+                settingsPanel.Visible = showSettings;
+                if (showSettings) settingsPanel.BringToFront();
+                else processPanel.BringToFront();
+            }
+            finally
+            {
+                if (freeze)
+                {
+                    SendMessage(pageHost.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
+                    RedrawWindow(pageHost.Handle, IntPtr.Zero, IntPtr.Zero,
+                        RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                }
+            }
             btnProcesses.Selected = !showSettings;
             btnSettings.Selected = showSettings;
         }
+
+        // 隐藏页的子控件窗口默认要等首次显示才创建，系统按钮/输入框创建瞬间会先刷一层浅色底；
+        // 主页显示后空闲时提前建好，首次切到设置页就不再现场创建几十个窗口
+        static void CreateHandlesDeep(Control c)
+        {
+            if (!c.IsHandleCreated) { IntPtr unused = c.Handle; }
+            foreach (Control child in c.Controls) CreateHandlesDeep(child);
+        }
+
+        const int WM_SETREDRAW = 0x000B;
+        const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004, RDW_ALLCHILDREN = 0x0080, RDW_UPDATENOW = 0x0100, RDW_FRAME = 0x0400;
+
+        [DllImport("user32.dll")]
+        static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
         static Button MakeWindowButton(string text, string name, int width, bool close)
         {
@@ -338,6 +388,13 @@ namespace quickHide
                     owner.cfg.HideHotkey, owner.cfg.ShowHotkey, owner.cfg.ScaleHotkey);
             }
             catch { }
+        }
+
+        internal void UpdateMemory(int loadPct)
+        {
+            if (IsDisposed) return;
+            lblMem.Text = loadPct < 0 ? "清理内存" : "内存 " + loadPct + "% · 清理";
+            lblMem.LinkColor = loadPct >= owner.cfg.AutoCleanMemPercent ? Theme.Warn : Theme.FgDim;
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)

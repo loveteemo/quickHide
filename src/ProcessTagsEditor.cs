@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -196,6 +197,9 @@ namespace quickHide
             loading = true;
             try
             {
+                var oldProcesses = new List<string>(processes);
+                var oldKeywords = new List<string>(keywords);
+                var oldExclusions = new List<string>(exclusions);
                 processes.Clear();
                 keywords.Clear();
                 exclusions.Clear();
@@ -216,7 +220,10 @@ namespace quickHide
                 }
                 runningMode.Checked = mode == "running";
                 manualMode.Checked = !runningMode.Checked;
-                RenderTags();
+                // 每次切到设置页都会回填；内容没变就别销毁重建标签按钮（重建会闪浅色底）
+                if (!processes.SequenceEqual(oldProcesses) || !keywords.SequenceEqual(oldKeywords)
+                    || !exclusions.SequenceEqual(oldExclusions) || tags.Controls.Count == 0 && processes.Count + keywords.Count + exclusions.Count > 0)
+                    RenderTags();
             }
             finally { loading = false; }
         }

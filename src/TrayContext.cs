@@ -23,10 +23,16 @@ public class TrayContext : ApplicationContext
     internal readonly WindowTargetSelection windowTargets = new WindowTargetSelection();
     readonly HotkeyWindow hotwin;
     readonly NotifyIcon tray;
+    readonly NotifyIcon memTray;
+    Icon memTrayIcon;
+    int lastMemTrayKey = -1;
     readonly System.Windows.Forms.Timer watcher;
+    readonly System.Windows.Forms.Timer memTimer;
+    DateTime lastAutoClean = DateTime.MinValue;
     ToolStripMenuItem miHide, miShow, miAutorun;
     HomeForm home;
     volatile bool exiting;
+    internal bool Exiting { get { return exiting; } }
     System.Threading.Tasks.Task actionTail;
     int watcherQueued;
     // 热键槽位当前实际生效的组合（注册失败回退时用）
@@ -74,11 +80,12 @@ public class TrayContext : ApplicationContext
             UpdateMenuState();
         };
 
+        var menu = BuildMenu();
         tray = new NotifyIcon
         {
             Icon = Theme.AppIcon,
             Text = "quickHide - 未隐藏",
-            ContextMenuStrip = BuildMenu(),
+            ContextMenuStrip = menu,
             Visible = true,
         };
         // 托盘左键 = 打开主页（Click 事件左右键都会触发，必须用 MouseClick 过滤，否则右键会抢掉菜单）
@@ -92,6 +99,18 @@ public class TrayContext : ApplicationContext
             pendingUpdateVersion = null;
             ShowAbout();
         };
+
+        // 盾牌旁的内存占用百分比图标（风格对齐 Mem Reduct：绿/琥珀/红数字方块，双击或中键立即清理）
+        memTray = new NotifyIcon
+        {
+            Text = "quickHide 内存",
+            ContextMenuStrip = menu,
+        };
+        memTray.Icon = Theme.AppIcon;
+        memTray.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) CleanMemory(false); };
+        memTray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Middle) CleanMemory(false); };
+        PromoteTrayIconsAsync();
+
         engine.StateChanged += UpdateMenuState;
 
         // 上次异常退出留下的隐藏状态 → 先还原
@@ -122,10 +141,184 @@ public class TrayContext : ApplicationContext
         };
         watcher.Start();
 
+        memTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        memTimer.Tick += (s, e) => OnMemoryTick();
+        ApplyMemorySettings();
+
         StartUpdateCheck();
+        StartShowHomeListener();
 
         // 等消息循环启动后显示主页，让任务栏查询图标时 UI 线程能够及时响应。
+        // 自启路径同步放到主页弹出之后，避免计划任务 COM 查询挡住首屏。
         hotwin.BeginInvoke((Action)ShowHome);
+        hotwin.BeginInvoke((Action)RefreshAutorunPath);
+    }
+
+    void ApplyMemorySettings()
+    {
+        if (exiting) return;
+        memTimer.Enabled = cfg.MemMonitor;
+        if (cfg.MemMonitor) OnMemoryTick();
+        else if (home != null && !home.IsDisposed) home.UpdateMemory(-1);
+        memTray.Visible = cfg.MemMonitor && !cfg.HideMemTray;
+    }
+
+    void OnMemoryTick()
+    {
+        int load; ulong avail;
+        if (exiting || !cfg.MemMonitor || !MemoryCleaner.TryGetUsage(out load, out avail)) return;
+        UpdateMemTray(load, avail);
+        if (home != null && !home.IsDisposed && home.Visible) home.UpdateMemory(load);
+        // 冷却 2 分钟：清完后系统会把常用页读回来，频繁清理只会反复抖动
+        if (cfg.AutoCleanMem && load >= cfg.AutoCleanMemPercent && (DateTime.UtcNow - lastAutoClean).TotalMinutes >= 2)
+        {
+            lastAutoClean = DateTime.UtcNow;
+            CleanMemory(true);
+        }
+    }
+
+    internal void CleanMemory(bool auto)
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            long freed = MemoryCleaner.Clean();
+            if (freed == -1 || exiting) return;
+            int load; ulong avail;
+            MemoryCleaner.TryGetUsage(out load, out avail);
+            string msg = freed == -2
+                ? "内存清理失败：需要以管理员身份运行"
+                : string.Format("{0}已释放 {1} MB 内存，当前占用 {2}%", auto ? "自动清理：" : "", freed / (1024 * 1024), load);
+            Program.LogRun(msg);
+            try
+            {
+                hotwin.BeginInvoke((Action)delegate
+                {
+                    if (exiting) return;
+                    if (cfg.MemMonitor)
+                    {
+                        UpdateMemTray(load, avail);
+                        if (home != null && !home.IsDisposed) home.UpdateMemory(load);
+                    }
+                    if (freed == -2) ShowWarn(msg);
+                    else if (auto) ShowActionTip(msg);
+                    else ShowTip(msg, false);
+                });
+            }
+            catch { }
+        });
+    }
+
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+
+    void UpdateMemTray(int load, ulong avail)
+    {
+        int clamped = Math.Min(99, Math.Max(0, load));
+        int level = load >= cfg.AutoCleanMemPercent || load >= 90 ? 2 : (load >= 70 ? 1 : 0);
+        int key = (clamped << 2) | level;
+        if (key != lastMemTrayKey)
+        {
+            Icon next = BuildMemIcon(clamped, level);
+            Icon prev = memTrayIcon;
+            memTray.Icon = next;
+            memTrayIcon = next;
+            lastMemTrayKey = key;
+            if (prev != null) prev.Dispose();
+        }
+        string tip = string.Format("quickHide 内存 {0}%（可用 {1:0.0} GB）\n双击或中键立即清理",
+            load, avail / (1024.0 * 1024 * 1024));
+        if (tip.Length >= 63) tip = tip.Substring(0, 62);
+        if (memTray.Text != tip) memTray.Text = tip;
+    }
+
+    static Icon BuildMemIcon(int pct, int level)
+    {
+        Size sz = SystemInformation.SmallIconSize;
+        int w = Math.Max(16, sz.Width), h = Math.Max(16, sz.Height);
+        Color bg = level == 2 ? Color.FromArgb(186, 48, 48)
+            : (level == 1 ? Color.FromArgb(196, 124, 24) : Color.FromArgb(34, 134, 74));
+        string txt = pct.ToString();
+        float fontPx = (float)Math.Round(h * (txt.Length >= 2 ? 0.66 : 0.72));
+        using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        using (var g = Graphics.FromImage(bmp))
+        using (var font = new Font("Segoe UI", fontPx, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var sf = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+        })
+        {
+            g.Clear(bg);
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            g.DrawString(txt, font, Brushes.White, new RectangleF(-0.5f, 0, w + 1f, h), sf);
+            IntPtr hIcon = bmp.GetHicon();
+            try { return (Icon)Icon.FromHandle(hIcon).Clone(); }
+            finally { DestroyIcon(hIcon); }
+        }
+    }
+
+    // Win11 新注册的托盘图标默认藏在 ^ 折叠区；仅对尚未设置过的本进程条目开启常驻任务栏，尊重用户后续手动关闭。
+    void PromoteTrayIconsAsync()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            int[] delays = { 500, 1800 };
+            string exe = Application.ExecutablePath;
+            string fileSuffix = "\\" + Path.GetFileName(exe);
+            foreach (int ms in delays)
+            {
+                Thread.Sleep(ms);
+                if (exiting) return;
+                try
+                {
+                    using (var root = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings", true))
+                    {
+                        if (root == null) return;
+                        foreach (string name in root.GetSubKeyNames())
+                        using (var sub = root.OpenSubKey(name, true))
+                        {
+                            if (sub == null) continue;
+                            string p = sub.GetValue("ExecutablePath") as string;
+                            if (p == null) continue;
+                            bool match = string.Equals(p, exe, StringComparison.OrdinalIgnoreCase)
+                                || (p.StartsWith("{", StringComparison.Ordinal) && p.EndsWith(fileSuffix, StringComparison.OrdinalIgnoreCase));
+                            if (match && sub.GetValue("IsPromoted") == null)
+                                sub.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+                        }
+                    }
+                }
+                catch { }
+            }
+        });
+    }
+
+    void RefreshAutorunPath()
+    {
+        if (exiting) return;
+        if (!Autorun.Refresh(Application.ExecutablePath))
+            MessageBox.Show("开机自启路径更新失败。请在设置中关闭后重新开启开机自启，避免重启后运行旧版本。",
+                "quickHide", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    void StartShowHomeListener()
+    {
+        var ev = Program.ShowHomeEvent;
+        if (ev == null) return;
+        var thread = new Thread(() =>
+        {
+            while (!exiting)
+            {
+                try
+                {
+                    if (!ev.WaitOne(400)) continue;
+                    if (exiting) break;
+                    hotwin.BeginInvoke((Action)ShowHome);
+                }
+                catch { break; }
+            }
+        });
+        thread.IsBackground = true;
+        thread.Name = "quickHide-ShowHome";
+        thread.Start();
     }
 
     // 启动后静默检查更新：旧版本才提示，网络失败不打扰
@@ -180,6 +373,7 @@ public class TrayContext : ApplicationContext
         miHide = AddMenuItem(menu, "一键隐藏 (&H)", (s, e) => DoHide());
         miShow = AddMenuItem(menu, "一键还原 (&S)", (s, e) => DoShow());
         miShow.Enabled = engine.HasActiveSession;
+        AddMenuItem(menu, "清理内存 (&C)", (s, e) => CleanMemory(false));
         AddMenuItem(menu, "-", null);
         miAutorun = AddMenuItem(menu, "开机自启", AutorunToggled);
         miAutorun.CheckOnClick = true;
@@ -375,11 +569,14 @@ public class TrayContext : ApplicationContext
 
     void ShowHome()
     {
-        if (home == null || home.IsDisposed) home = new HomeForm(this);
+        bool fresh = home == null || home.IsDisposed;
+        if (fresh) home = new HomeForm(this);
         if (home.WindowState == FormWindowState.Minimized) home.WindowState = FormWindowState.Normal;
         home.Show();
         home.Activate();
+        home.BringToFront();
         home.RefreshStatus();
+        if (!fresh) home.RefreshWindowList();
     }
 
     // 让 mtime 监视器忽略刚才那次程序自己写的 ini（避免无意义的重载气泡）
@@ -644,6 +841,11 @@ public class TrayContext : ApplicationContext
         cfg.SuspendOnHide = newCfg.SuspendOnHide;
         cfg.ListMode = newCfg.ListMode;
         cfg.RemindOnRebind = newCfg.RemindOnRebind;
+        cfg.AutoCleanMem = newCfg.AutoCleanMem;
+        cfg.AutoCleanMemPercent = newCfg.AutoCleanMemPercent;
+        cfg.MemMonitor = newCfg.MemMonitor;
+        cfg.HideMemTray = newCfg.HideMemTray;
+        ApplyMemorySettings();
         cfg.MTime = newCfg.MTime;
         cfg.Path = newCfg.Path;
         watcher.Interval = Math.Max(100, cfg.WatchIntervalMs);
@@ -796,11 +998,16 @@ public class TrayContext : ApplicationContext
     {
         Program.LogRun("退出程序（当前隐藏 " + engine.HiddenCount + " 个窗口，退出还原=" + (cfg.RestoreOnExit ? "开" : "关") + "）");
         exiting = true;
+        try { if (Program.ShowHomeEvent != null) Program.ShowHomeEvent.Set(); } catch { }
         watcher.Stop();
+        memTimer.Stop();
         engine.Stop(cfg.RestoreOnExit);
         UnregisterHotkeys();
         tray.Visible = false;
         tray.Dispose();
+        memTray.Visible = false;
+        memTray.Dispose();
+        if (memTrayIcon != null) { memTrayIcon.Dispose(); memTrayIcon = null; }
         hotwin.Close();
         Application.Exit();
     }

@@ -23,7 +23,8 @@ namespace quickHide
         readonly System.Windows.Forms.Timer fbTimer = new System.Windows.Forms.Timer { Interval = 2600 };
         readonly ProcessTagsEditor processTags;
         readonly NumericUpDown numWatch;
-        readonly ToggleSwitch swRestore, swAutorun, swHideTaskbar, swShowBg, swMute, swSuspend, swListMode, swRemind;
+        readonly ToggleSwitch swRestore, swAutorun, swHideTaskbar, swShowBg, swMute, swSuspend, swListMode, swRemind, swAutoClean, swMemMonitor, swHideMemTray;
+        readonly ComboBox cbCleanPct;
         readonly Label lblSaved; // “已自动保存”轻提示：自动保存是隐式行为，需要可见回执
         readonly System.Windows.Forms.Timer savedTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         // 列表模式切换并保存后触发（主页刷新列表用）
@@ -131,6 +132,26 @@ namespace quickHide
                 "列表同时显示没有可见窗口的后台/托盘程序（默认只显示有窗口的软件）");
             swRemind = AddSwitchRow(form, "操作成功后弹窗提醒",
                 "开启：隐藏/还原/缩放/热键换绑成功后在屏幕右下角弹出提示（默认）。关闭：以上提示全部不再弹出，仅换绑时在热键框后短暂显示“设置完成”");
+            AddDivider(form);
+
+            // ---------- 内存清理 ----------
+            AddSection(form, "内存清理", false,
+                "清理方式与 Mem Reduct 相同：清空进程工作集、系统文件缓存、修改页列表、低优先级备用列表、注册表缓存，并合并相同内存页。\n\n不清理高优先级备用列表，避免游戏重新读盘卡顿。可随时从托盘菜单「清理内存」或主页底部「内存 xx% · 清理」手动清理。");
+            swMemMonitor = AddSwitchRow(form, "开启内存监听",
+                "每 3 秒读取一次物理内存占用，用于任务栏数字图标、主页底部百分比和自动清理。关闭后以上功能停止，仍可从托盘菜单手动清理");
+            swHideMemTray = AddSwitchRow(form, "隐藏任务栏内存数字图标",
+                "开启后不在任务栏显示内存百分比数字图标（内存监听和自动清理照常工作）");
+            swAutoClean = AddSwitchRow(form, "内存占用过高时自动清理",
+                "每 3 秒检查一次物理内存占用，超过阈值时自动清理（两次自动清理至少间隔 2 分钟）");
+            cbCleanPct = new FlatComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 100,
+                AccessibleName = "自动清理阈值",
+                Margin = new Padding(0, 3, 0, 3),
+            };
+            for (int p = 50; p <= 95; p += 5) cbCleanPct.Items.Add(p + "%");
+            AddRow(form, "自动清理阈值", cbCleanPct, "物理内存占用达到该百分比时触发自动清理");
             AddDivider(form);
 
             // ---------- 运行 ----------
@@ -287,6 +308,10 @@ namespace quickHide
                 QueueAutoSave();
             };
             swRemind.CheckedChanged += (s, e) => QueueAutoSave();
+            swMemMonitor.CheckedChanged += (s, e) => { SyncMemoryControls(); QueueAutoSave(); };
+            swHideMemTray.CheckedChanged += (s, e) => QueueAutoSave();
+            swAutoClean.CheckedChanged += (s, e) => QueueAutoSave();
+            cbCleanPct.SelectedIndexChanged += (s, e) => QueueAutoSave();
             numWatch.ValueChanged += (s, e) => QueueAutoSave();
             fbTimer.Tick += (s, e) =>
             {
@@ -690,6 +715,13 @@ namespace quickHide
             ShowSavedReceipt();
         }
 
+        // 数字图标与自动清理依赖内存监听：监听关闭时置灰
+        void SyncMemoryControls()
+        {
+            bool on = swMemMonitor.Checked;
+            swHideMemTray.Enabled = swAutoClean.Enabled = cbCleanPct.Enabled = on;
+        }
+
         public void ReloadFromCfg()
         {
             loading = true;
@@ -708,6 +740,11 @@ namespace quickHide
                 swMute.Checked = owner.cfg.MuteOnHide;
                 swSuspend.Checked = owner.cfg.SuspendOnHide;
                 swRemind.Checked = owner.cfg.RemindOnRebind;
+                swMemMonitor.Checked = owner.cfg.MemMonitor;
+                swHideMemTray.Checked = owner.cfg.HideMemTray;
+                swAutoClean.Checked = owner.cfg.AutoCleanMem;
+                cbCleanPct.SelectedIndex = (owner.cfg.AutoCleanMemPercent / 5 * 5 - 50) / 5;
+                SyncMemoryControls();
             }
             finally
             {
@@ -745,6 +782,10 @@ namespace quickHide
             owner.cfg.ShowBackgroundProcs = swShowBg.Checked;
             owner.cfg.ListMode = swListMode.Checked ? "window" : "process";
             owner.cfg.RemindOnRebind = swRemind.Checked;
+            owner.cfg.MemMonitor = swMemMonitor.Checked;
+            owner.cfg.HideMemTray = swHideMemTray.Checked;
+            owner.cfg.AutoCleanMem = swAutoClean.Checked;
+            if (cbCleanPct.SelectedIndex >= 0) owner.cfg.AutoCleanMemPercent = 50 + cbCleanPct.SelectedIndex * 5;
             if (swAutorun.Checked != TrayContext.AutorunEnabled() &&
                 !TrayContext.SetAutorunRegistry(swAutorun.Checked))
             {
