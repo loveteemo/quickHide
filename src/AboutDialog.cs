@@ -78,7 +78,7 @@ namespace quickHide
             {
                 Text = "quickHide " + Program.Version,
                 AutoSize = true,
-                ForeColor = Color.White,
+                ForeColor = Theme.Fg,
                 Font = Theme.FontTitle,
                 Margin = new Padding(0, 4, 0, 0),
             };
@@ -125,7 +125,7 @@ namespace quickHide
                 Visible = false,
                 Margin = new Padding(2, 6, 0, 6),
             };
-            txtUpdate.HandleCreated += (s, e) => Win32.EnableDarkScrollbars(txtUpdate.Handle);
+            txtUpdate.HandleCreated += (s, e) => Win32.ApplyScrollbarTheme(txtUpdate.Handle);
 
             // ---- 权限说明 ----
             var note = new Label
@@ -501,7 +501,7 @@ namespace quickHide
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            Win32.EnableDarkTitleBar(Handle);
+            Win32.ApplyWindowChrome(Handle);
         }
 
         // 打开关于页即自动检查更新：有新版本时按钮直接变“下载”，不用再手动点
@@ -512,7 +512,7 @@ namespace quickHide
             Height = Math.Min(Height, workArea.Height - 32);
             Top = Math.Max(workArea.Top + 16, Math.Min(Top, workArea.Bottom - Height - 16));
             base.OnShown(e);
-            Win32.EnableDarkTitleBar(Handle);
+            Win32.ApplyWindowChrome(Handle);
             CheckUpdate();
         }
 

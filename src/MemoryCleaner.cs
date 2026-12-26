@@ -3,9 +3,32 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace quickHide
 {
+// UI 定时器只负责压力采样；真正整理还需游戏状态和冷却检查。
+sealed class AutoCleanPolicy
+{
+    int highSamples;
+    TimeSpan nextAllowed;
+
+    public void ResetSamples() { highSamples = 0; }
+
+    public bool ShouldClean(int load, int threshold, TimeSpan now)
+    {
+        if (load < threshold || now < nextAllowed) ResetSamples();
+        else if (++highSamples >= 10) return true;
+        return false;
+    }
+
+    public void OnClean(TimeSpan now)
+    {
+        ResetSamples();
+        nextAllowed = now + TimeSpan.FromMinutes(10);
+    }
+}
+
 static class MemoryCleaner
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -41,6 +64,43 @@ static class MemoryCleaner
     const int MemoryPurgeLowPriorityStandbyList = 5;
 
     static int busy;
+
+    [DllImport("kernel32.dll")] static extern SafeFileHandle OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(SafeFileHandle h, out long created, out long exit, out long kernel, out long user);
+    [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(SafeFileHandle h);
+
+    internal static bool TrimGame(int pid, long started, Func<bool> stillHidden)
+    {
+        if (Interlocked.Exchange(ref busy, 1) == 1) return false;
+        try
+        {
+            // QUERY_LIMITED_INFORMATION | SET_QUOTA；仅请求必要权限，拒绝访问即跳过。
+            using (var h = OpenProcess(0x1000 | 0x100, false, pid))
+            {
+                long created, exit, kernel, user;
+                return !h.IsInvalid && GetProcessTimes(h, out created, out exit, out kernel, out user)
+                    && created == started && exit == 0 && stillHidden() && EmptyWorkingSet(h);
+            }
+        }
+        finally { Interlocked.Exchange(ref busy, 0); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PerformanceInfo
+    {
+        public uint Size;
+        public UIntPtr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable,
+            SystemCache, KernelTotal, KernelPaged, KernelNonpaged, PageSize;
+        public uint Handles, Processes, Threads;
+    }
+    [DllImport("psapi.dll")] static extern bool GetPerformanceInfo(out PerformanceInfo info, uint size);
+
+    public static int CommitPercent()
+    {
+        PerformanceInfo info;
+        if (!GetPerformanceInfo(out info, (uint)Marshal.SizeOf(typeof(PerformanceInfo))) || info.CommitLimit == UIntPtr.Zero) return -1;
+        return (int)(100.0 * info.CommitTotal.ToUInt64() / info.CommitLimit.ToUInt64());
+    }
 
     public static bool TryGetUsage(out int loadPct, out ulong availBytes)
     {

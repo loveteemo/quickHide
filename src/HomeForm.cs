@@ -22,14 +22,16 @@ namespace quickHide
         readonly HeaderTabButton btnProcesses, btnSettings;
         readonly PictureBox headerIcon;
         readonly ProcessPanel processPanel;
-        readonly SettingsPanel settingsPanel;
+        SettingsPanel settingsPanel;
         readonly Label lblDot, lblState, lblHints;
+        readonly ToolTip memoryTip = Theme.MemoryTip();
         readonly LinkLabel lblMem;
 
         public HomeForm(TrayContext owner)
         {
             this.owner = owner;
 
+            SuspendLayout();
             Text = "quickHide 主页";
             Icon = Theme.AppIconLarge;
             StartPosition = FormStartPosition.CenterScreen;
@@ -49,11 +51,11 @@ namespace quickHide
             var header = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 38,
+                Height = 44,
                 ColumnCount = 4,
                 RowCount = 1,
-                BackColor = Theme.Border,
-                Padding = new Padding(0, 0, 0, 1),
+                BackColor = Theme.Bg,
+                Padding = new Padding(0),
                 Margin = new Padding(0),
             };
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -77,13 +79,13 @@ namespace quickHide
                 Image = Theme.AppIcon.ToBitmap(),
                 Size = new Size(20, 20),
                 SizeMode = PictureBoxSizeMode.Zoom,
-                Margin = new Padding(0, 8, 8, 0),
+                Margin = new Padding(4, 12, 8, 0),
             };
             var brandName = new Label
             {
                 Text = "quickHide",
                 Width = 78,
-                Height = 37,
+                Height = 44,
                 TextAlign = ContentAlignment.MiddleLeft,
                 ForeColor = Theme.Fg,
                 Font = Theme.FontStrong,
@@ -121,7 +123,7 @@ namespace quickHide
                 BackColor = Theme.Bg,
                 Margin = new Padding(0),
             };
-            var btnClose = MakeWindowButton("×", "关闭", 52, true);
+            var btnClose = MakeWindowButton("×", "关闭", 48, true);
             var btnMinimize = MakeWindowButton("—", "最小化", 46, false);
             btnClose.Click += (s, e) => Close();
             btnMinimize.Click += (s, e) => WindowState = FormWindowState.Minimized;
@@ -178,7 +180,7 @@ namespace quickHide
             lblMem = Theme.MakeLink("");
             lblMem.LinkColor = Theme.FgDim;
             lblMem.Margin = new Padding(14, 2, 0, 0);
-            lblMem.LinkClicked += (s, e) => owner.CleanMemory(false);
+            lblMem.LinkClicked += (s, e) => owner.CleanMemory();
             stateRow.Controls.Add(lblMem);
             int memLoad; ulong memAvail;
             UpdateMemory(owner.cfg.MemMonitor && MemoryCleaner.TryGetUsage(out memLoad, out memAvail) ? memLoad : -1);
@@ -214,13 +216,11 @@ namespace quickHide
             // ---- 内容页由顶部导航切换，避免标题栏下再出现一层独立页签 ----
             pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Margin = new Padding(0) };
             processPanel = new ProcessPanel(owner) { Dock = DockStyle.Fill };
-            settingsPanel = new SettingsPanel(owner) { Dock = DockStyle.Fill };
-            settingsPanel.ModeChanged = () => processPanel.ReloadView();
             // 关窗时补交仍在录入框里未失焦的热键改动（点 X 关窗不会触发 LostFocus）
             // 点 X 只隐藏到托盘，再次从任务栏/托盘打开时不必重建整个主页。
             FormClosing += (s, e) =>
             {
-                settingsPanel.FlushPendingEdits();
+                if (settingsPanel != null) settingsPanel.FlushPendingEdits();
                 if (!owner.Exiting && e.CloseReason == CloseReason.UserClosing)
                 {
                     e.Cancel = true;
@@ -228,9 +228,8 @@ namespace quickHide
                 }
             };
             // 点击本程序以外的窗口 → 结束热键录入态（取消高亮 + 提交换绑）
-            Deactivate += (s, e) => settingsPanel.EndAllRecording();
+            Deactivate += (s, e) => { if (settingsPanel != null) settingsPanel.EndAllRecording(); };
 
-            pageHost.Controls.Add(settingsPanel);
             pageHost.Controls.Add(processPanel);
             btnProcesses.Click += (s, e) => SelectPage(false);
             btnSettings.Click += (s, e) => SelectPage(true);
@@ -243,12 +242,33 @@ namespace quickHide
 
             owner.engine.StateChanged += OnEngineStateChanged;
             RefreshStatus();
+            ResumeLayout(true);
         }
+
+        bool nativeRounded;
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             ApplyWindowIcons();
+            // Win11：DWM 负责圆角与 1px 边框，自绘边框会在圆角处被裁出缺口，故撤掉
+            nativeRounded = Win32.TryRoundCorners(Handle);
+            if (nativeRounded)
+            {
+                Padding = new Padding(0);
+                BackColor = Theme.Bg;
+            }
+        }
+
+        // 无边框窗口默认没有阴影；CS_DROPSHADOW 在 Win11 圆角下会跟随圆角
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000;
+                return cp;
+            }
         }
 
         protected override void OnShown(EventArgs e)
@@ -259,10 +279,28 @@ namespace quickHide
             {
                 if (!IsDisposed && IsHandleCreated) ApplyWindowIcons();
             });
-            BeginInvoke((Action)delegate
-            {
-                if (!IsDisposed && !settingsPanel.Visible) CreateHandlesDeep(settingsPanel);
-            });
+            Application.Idle += OnFirstIdle;
+        }
+
+        void OnFirstIdle(object sender, EventArgs e)
+        {
+            Application.Idle -= OnFirstIdle;
+            if (!IsDisposed && !Disposing) EnsureSettings();
+        }
+
+        void EnsureSettings()
+        {
+            if (settingsPanel != null) return;
+            settingsPanel = new SettingsPanel(owner) { Dock = DockStyle.Fill, Visible = false, Size = pageHost.ClientSize };
+            settingsPanel.ModeChanged = processPanel.ReloadView;
+            pageHost.Controls.Add(settingsPanel);
+            CreateHandlesDeep(settingsPanel);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { Application.Idle -= OnFirstIdle; memoryTip.Dispose(); }
+            base.Dispose(disposing);
         }
 
         void ApplyWindowIcons()
@@ -283,23 +321,24 @@ namespace quickHide
 
         void SelectPage(bool showSettings)
         {
-            // 切换期间冻结重绘，换完一次性画出，避免中间态（半个页面/浅色底）闪到屏幕上
+            if (showSettings ? btnSettings.Selected : btnProcesses.Selected) return;
+            if (showSettings) EnsureSettings();
+            pageHost.SuspendLayout();
+            // 切页时只显示一页，不必再调整控件层级。
             bool freeze = pageHost.IsHandleCreated;
             if (freeze) SendMessage(pageHost.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
             try
             {
                 processPanel.Visible = !showSettings;
-                settingsPanel.Visible = showSettings;
-                if (showSettings) settingsPanel.BringToFront();
-                else processPanel.BringToFront();
+                if (settingsPanel != null) settingsPanel.Visible = showSettings;
             }
             finally
             {
+                pageHost.ResumeLayout(true);
                 if (freeze)
                 {
                     SendMessage(pageHost.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
-                    RedrawWindow(pageHost.Handle, IntPtr.Zero, IntPtr.Zero,
-                        RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                    pageHost.Invalidate(true);
                 }
             }
             btnProcesses.Selected = !showSettings;
@@ -315,10 +354,6 @@ namespace quickHide
         }
 
         const int WM_SETREDRAW = 0x000B;
-        const uint RDW_INVALIDATE = 0x0001, RDW_ERASE = 0x0004, RDW_ALLCHILDREN = 0x0080, RDW_UPDATENOW = 0x0100, RDW_FRAME = 0x0400;
-
-        [DllImport("user32.dll")]
-        static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
 
         static Button MakeWindowButton(string text, string name, int width, bool close)
         {
@@ -326,10 +361,10 @@ namespace quickHide
             {
                 Text = text,
                 AccessibleName = name,
-                Size = new Size(width, 37),
+                Size = new Size(width, 44),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = Theme.Bg,
-                ForeColor = Theme.Fg,
+                ForeColor = Theme.FgDim,
                 Font = close ? Theme.FontTitle : Theme.FontTab,
                 Cursor = Cursors.Hand,
                 UseVisualStyleBackColor = false,
@@ -339,10 +374,15 @@ namespace quickHide
             button.FlatAppearance.BorderSize = 0;
             button.FlatAppearance.MouseOverBackColor = close
                 ? Color.FromArgb(196, 43, 28)
-                : Theme.Lighten(Theme.Bg, 12);
+                : Theme.Blend(Theme.Bg, Color.Black, 0.05f);
             button.FlatAppearance.MouseDownBackColor = close
                 ? Color.FromArgb(160, 35, 24)
-                : Theme.Lighten(Theme.Bg, 18);
+                : Theme.Blend(Theme.Bg, Color.Black, 0.09f);
+            if (close)
+            {
+                button.MouseEnter += (s, e) => button.ForeColor = Color.White;
+                button.MouseLeave += (s, e) => button.ForeColor = Theme.FgDim;
+            }
             return button;
         }
 
@@ -355,7 +395,7 @@ namespace quickHide
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            if (ClientSize.Width < 1 || ClientSize.Height < 1) return;
+            if (nativeRounded || ClientSize.Width < 1 || ClientSize.Height < 1) return;
             using (var pen = new Pen(Theme.Border))
                 e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
         }
@@ -393,7 +433,10 @@ namespace quickHide
         internal void UpdateMemory(int loadPct)
         {
             if (IsDisposed) return;
-            lblMem.Text = loadPct < 0 ? "清理内存" : "内存 " + loadPct + "% · 清理";
+            string game = string.IsNullOrEmpty(owner.GameSummary) ? "" : " · " + owner.GameSummary;
+            lblMem.Text = loadPct < 0 ? "全局清理" : "内存 " + loadPct + "%" + game + " · 全局清理";
+            string tip = (loadPct < 0 ? "" : owner.GameDetails) + "点击执行全局深度清理，可能引起短暂卡顿。";
+            if (memoryTip.GetToolTip(lblMem) != tip) memoryTip.SetToolTip(lblMem, tip);
             lblMem.LinkColor = loadPct >= owner.cfg.AutoCleanMemPercent ? Theme.Warn : Theme.FgDim;
         }
 
@@ -424,7 +467,7 @@ namespace quickHide
 
         internal void RefreshSettings()
         {
-            settingsPanel.ReloadFromCfg();
+            if (settingsPanel != null) settingsPanel.ReloadFromCfg();
             RefreshStatus();
         }
 
@@ -433,6 +476,7 @@ namespace quickHide
             processPanel.RemoveWindowTargets(deadKeys);
         }
 
+        // 胶囊页签：选中 = --lg-selection rgb(0 0 0 / .1)，悬停 = --lg-hover rgb(0 0 0 / .05)
         sealed class HeaderTabButton : Button
         {
             bool selected;
@@ -445,53 +489,43 @@ namespace quickHide
                 {
                     if (selected == value) return;
                     selected = value;
-                    UpdateAppearance();
+                    Invalidate();
                 }
             }
 
             public HeaderTabButton(string text)
             {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                         ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
                 Text = text;
-                Size = new Size(76, 37);
+                Size = new Size(68, 44);
                 FlatStyle = FlatStyle.Flat;
                 BackColor = Theme.Bg;
-                ForeColor = Theme.FgDim;
                 Font = Theme.FontTab;
                 Cursor = Cursors.Hand;
                 UseVisualStyleBackColor = false;
-                Margin = new Padding(0);
+                Margin = new Padding(2, 0, 2, 0);
                 FlatAppearance.BorderSize = 0;
-                FlatAppearance.MouseOverBackColor = Theme.Lighten(Theme.Bg, 8);
                 TabStop = true;
             }
 
-            void UpdateAppearance()
-            {
-                BackColor = selected ? Theme.Panel : (hovering ? Theme.Lighten(Theme.Bg, 8) : Theme.Bg);
-                ForeColor = selected ? Theme.Fg : Theme.FgDim;
-                Invalidate();
-            }
-
-            protected override void OnMouseEnter(EventArgs e)
-            {
-                hovering = true;
-                UpdateAppearance();
-                base.OnMouseEnter(e);
-            }
-
-            protected override void OnMouseLeave(EventArgs e)
-            {
-                hovering = false;
-                UpdateAppearance();
-                base.OnMouseLeave(e);
-            }
+            protected override void OnMouseEnter(EventArgs e) { hovering = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { hovering = false; Invalidate(); base.OnMouseLeave(e); }
 
             protected override void OnPaint(PaintEventArgs e)
             {
-                base.OnPaint(e);
-                if (!selected) return;
-                using (var brush = new SolidBrush(Theme.Accent))
-                    e.Graphics.FillRectangle(brush, 22, Height - 3, Width - 44, 2);
+                var g = e.Graphics;
+                g.Clear(Theme.Bg);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                var pill = new RectangleF(0.5f, 8.5f, Width - 1.5f, Height - 17.5f);
+                if (selected || hovering)
+                {
+                    using (var path = Theme.RoundRect(pill, pill.Height / 2))
+                    using (var brush = new SolidBrush(Theme.Blend(Theme.Bg, Color.Black, selected ? 0.08f : 0.04f)))
+                        g.FillPath(brush, path);
+                }
+                TextRenderer.DrawText(g, Text, selected ? Theme.FontTabSelected : Theme.FontTab, ClientRectangle,
+                    selected ? Theme.Fg : Theme.FgDim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
     }

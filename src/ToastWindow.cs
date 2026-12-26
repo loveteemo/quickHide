@@ -14,8 +14,6 @@ namespace quickHide
     {
         const int LifeMs = 2400;   // 完整显示时长
         const int FadeStepMs = 70; // 淡出步进间隔
-        const int StripeW = 4;     // 左侧色条宽度
-        const int PadX = 16;       // 文本左右留白
 
         static ToastWindow current; // 连续提示时替换前一个
 
@@ -24,7 +22,6 @@ namespace quickHide
         bool clicked;
         readonly Timer life = new Timer { Interval = LifeMs };
         readonly Timer fade = new Timer { Interval = FadeStepMs };
-        readonly Font textFont;
 
         // UI 线程调用（TrayContext.ShowToast 已做 marshaling）
         public static void Show(string text, Action click)
@@ -48,30 +45,28 @@ namespace quickHide
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
-            BackColor = Theme.Panel;
-            ForeColor = Theme.Fg;
+            BackColor = Theme.Card;
             ShowWithoutActivationGuard(); // 不抢焦点，热键录入/游戏操作不被打断
 
-            // 字体挂在字段上，OnFormClosed 才释放——Label 绘制时不能拿着已释放的 Font
-            // （曾因 using 提前 dispose 导致首次绘制抛 GDI+ 异常，整窗变 DWM 红叉占位图）
-            textFont = new Font("Microsoft YaHei UI", 9.5F);
-            Size constrained = TextRenderer.MeasureText(text, textFont,
-                new Size(420, int.MaxValue), TextFormatFlags.WordBreak);
-            int w = Math.Min(constrained.Width + StripeW + PadX + 18, 460);
-            int h = Math.Max(44, constrained.Height + 22);
+            Size constrained = TextRenderer.MeasureText(text, Theme.FontBody,
+                new Size(420, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+            int w = constrained.Width + 38;
+            int h = Math.Max(44, constrained.Height + 24);
             var lbl = new Label
             {
                 Text = text,
-                Font = textFont,
+                Font = Theme.FontBody,
+                UseMnemonic = false,
                 ForeColor = Theme.Fg,
-                BackColor = Theme.Panel,
+                BackColor = Theme.Card,
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Bounds = new Rectangle(StripeW + PadX, 0, w - StripeW - PadX - 10, h),
+                Bounds = new Rectangle(22, 10, w - 38, h - 20),
             };
             lbl.Click += (s, e) => HandleClick();
             Controls.Add(lbl);
             Size = new Size(w, h);
+            Theme.RoundTip(this);
 
             // 工作区（排除任务栏）右下角
             Rectangle wa = SystemInformation.WorkingArea;
@@ -117,11 +112,7 @@ namespace quickHide
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using (var pen = new Pen(Theme.Border))
-                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-            // 左侧 4px 色条：一眼分清是"成功回执"还是"受阻提示"
-            using (var b = new SolidBrush(StripeColor))
-                e.Graphics.FillRectangle(b, 0, 0, StripeW, Height);
+            Theme.PaintTip(e.Graphics, ClientSize, StripeColor, true);
         }
 
         protected override void OnClick(EventArgs e)
@@ -144,7 +135,6 @@ namespace quickHide
             if (current == this) current = null;
             life.Dispose();
             fade.Dispose();
-            textFont.Dispose();
         }
 
         const int GWL_EXSTYLE = -20;

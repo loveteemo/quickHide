@@ -34,10 +34,10 @@ namespace quickHide
         {
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            BackColor = Theme.Bg;
+            BackColor = Theme.Card;
             ForeColor = Theme.Fg;
             Font = Theme.FontBody;
-            Margin = new Padding(2, 2, 0, 8);
+            Margin = new Padding(0, 10, 0, 8);
 
             root = new TableLayoutPanel
             {
@@ -108,8 +108,8 @@ namespace quickHide
             input.Enter += (s, e) => inputFrame.Invalidate();
             input.Leave += (s, e) => inputFrame.Invalidate();
             input.TextChanged += (s, e) => { feedback.Text = ""; feedback.Visible = false; };
-            inputFrame.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, inputFrame.ClientRectangle,
-                input.Focused ? Theme.Accent : Theme.Border, ButtonBorderStyle.Solid);
+            inputFrame.Paint += (s, e) => Theme.PaintField(e.Graphics, inputFrame.ClientRectangle,
+                BackColor, Theme.Panel, input.Focused);
             inputFrame.Controls.Add(input);
             runningProcesses = new FlatComboBox
             {
@@ -378,10 +378,7 @@ namespace quickHide
             tag.AccessibleName = "删除" + label;
             tag.Font = Theme.FontSmall;
             tag.MinimumSize = new Size(0, 28);
-            tag.Padding = new Padding(8, 2, 8, 2);
-            tag.BackColor = Theme.Panel;
-            tag.FlatAppearance.MouseOverBackColor = Theme.Btn;
-            tag.FlatAppearance.MouseDownBackColor = Theme.Darken(Theme.Panel, 4);
+            tag.Padding = new Padding(10, 2, 10, 2);
             tag.AutoEllipsis = true;
             tag.Margin = new Padding(0, 0, 8, 6);
             tag.MaximumSize = new Size(Math.Max(100, ClientSize.Width - 8), 0);

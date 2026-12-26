@@ -50,7 +50,7 @@ namespace quickHide
             base.OnGotFocus(e);
             Recording = true;
             textOnFocus = Text;
-            BackColor = Theme.Lighten(Theme.Panel, 10);
+            BackColor = Theme.Card;
             ForeColor = Theme.Accent;
             SelectAll();
             if (RecordingChanged != null) RecordingChanged(this, EventArgs.Empty);

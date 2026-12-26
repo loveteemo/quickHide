@@ -137,13 +137,13 @@ namespace quickHide
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            Win32.EnableDarkTitleBar(Handle);
+            Win32.ApplyWindowChrome(Handle);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            Win32.EnableDarkTitleBar(Handle);
+            Win32.ApplyWindowChrome(Handle);
         }
     }
 

@@ -106,25 +106,31 @@ namespace quickHide
             bar.Controls.Add(lblTip, 0, 0);
             bar.Controls.Add(btnRefresh, 1, 0);
 
-            var listHost = new Panel
+            var listHost = new GlassCard
             {
                 Dock = DockStyle.Fill,
-                BackColor = Theme.ListBg,
                 Margin = new Padding(0),
+                Padding = new Padding(6, 4, 4, 8),
             };
+            var listClip = new Panel { Dock = DockStyle.Fill, BackColor = Theme.ListBg, Margin = new Padding(0) };
+            listHost.Controls.Add(listClip);
             lvProcs = new BufferedListView
             {
                 View = View.Details,
                 CheckBoxes = true,
                 FullRowSelect = true,
-                Dock = DockStyle.Fill,
                 BackColor = Theme.ListBg,
                 ForeColor = Theme.Fg,
-                BorderStyle = BorderStyle.FixedSingle,
+                BorderStyle = BorderStyle.None,
                 Font = Theme.FontBody,
                 HideSelection = false,
                 Margin = new Padding(0),
             };
+            var listBar = new OverlayScrollBar(listClip, lvProcs, p => OverlayScrollBar.ScrollListView(lvProcs, p))
+            {
+                TopInset = lvProcs.HeaderHeight,
+            };
+            lvProcs.ScrollMaybeChanged = listBar.Sync;
             lvProcs.SmallImageList = iconList;
             lvProcs.Columns.Add("软件名称", 190); // 图标显示在名称文本左侧；勾选目标仍按内部进程名
             lvProcs.Columns.Add("窗口标题", 300);
@@ -207,13 +213,13 @@ namespace quickHide
                 Font = Theme.FontBody,
                 Visible = false,
             };
-            listHost.Controls.Add(lvProcs);
-            listHost.Controls.Add(lblEmpty);
-            listHost.Layout += (s, e) =>
+            listClip.Controls.Add(lblEmpty);
+            lblEmpty.BringToFront();
+            listClip.Layout += (s, e) =>
             {
-                // 让出列头和边框，空态始终在列表内容区内居中。
-                lblEmpty.SetBounds(1, 31, Math.Max(0, listHost.ClientSize.Width - 2),
-                    Math.Max(0, listHost.ClientSize.Height - 32));
+                // 让出列头，空态始终在列表内容区内居中。
+                lblEmpty.SetBounds(0, lvProcs.HeaderHeight, listClip.ClientSize.Width,
+                    Math.Max(0, listClip.ClientSize.Height - lvProcs.HeaderHeight));
             };
 
             lblFoot = new Label
@@ -309,9 +315,6 @@ namespace quickHide
         {
             if (lvProcs != null && autoSave != null && IsHandleCreated)
             {
-                // 深色滚动条，避免列表右侧/底部出现一条浅灰。放到消息队列末尾执行，
-                // 避开 WinForms 在句柄创建后再次设置控件主题（会覆盖本设置）。
-                BeginInvoke((Action)delegate { if (!IsDisposed) Win32.EnableDarkScrollbars(lvProcs.Handle); });
                 FitColumns();
                 ReloadView();
             }

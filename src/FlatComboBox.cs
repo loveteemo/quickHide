@@ -32,7 +32,7 @@ namespace quickHide
         {
             var info = new COMBOBOXINFO();
             info.cbSize = Marshal.SizeOf(info);
-            if (GetComboBoxInfo(Handle, ref info)) Win32.EnableDarkScrollbars(info.hwndList);
+            if (GetComboBoxInfo(Handle, ref info)) Win32.ApplyScrollbarTheme(info.hwndList);
         }
 
         protected override void OnDropDown(EventArgs e)
@@ -63,7 +63,7 @@ namespace quickHide
         protected override void OnDrawItem(DrawItemEventArgs e)
         {
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            Color back = selected ? Theme.Btn : Theme.Panel;
+            Color back = selected ? Theme.Btn : Theme.Card;
             using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
             if (e.Index < 0) return;
             var rect = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 20), e.Bounds.Height);
@@ -88,20 +88,18 @@ namespace quickHide
 
         void PaintField(Graphics g)
         {
-            g.Clear(BackColor);
             int arrowWidth = Math.Max(28, Font.Height + 12);
             var button = new Rectangle(Math.Max(0, Width - arrowWidth), 1, arrowWidth - 1, Math.Max(0, Height - 2));
-            using (var brush = new SolidBrush(hot || DroppedDown ? Theme.Btn : Theme.Panel))
-                g.FillRectangle(brush, button);
-            using (var pen = new Pen(Enabled && (Focused || DroppedDown) ? Theme.Accent : Theme.Border))
-                g.DrawRectangle(pen, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+            Theme.PaintField(g, new Rectangle(0, 0, Width, Height), Parent != null ? Parent.BackColor : Theme.Card,
+                Enabled && (hot || DroppedDown) ? Theme.Btn : Theme.Panel, Enabled && (Focused || DroppedDown));
             string text = SelectedIndex >= 0 ? GetItemText(SelectedItem) : "请选择运行中的进程";
             TextRenderer.DrawText(g, text, Font,
                 new Rectangle(10, 1, Math.Max(0, Width - arrowWidth - 14), Math.Max(0, Height - 2)),
                 Enabled && SelectedIndex >= 0 ? ForeColor : Theme.FgDim,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             int x = button.Left + button.Width / 2, y = Height / 2;
-            using (var pen = new Pen(Enabled ? Theme.Fg : Theme.FgDim, 1.5F))
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Enabled ? Theme.FgDim : Theme.Border, 1.5F))
                 g.DrawLines(pen, new Point[] { new Point(x - 4, y - 2), new Point(x, y + 2), new Point(x + 4, y - 2) });
         }
 

@@ -76,23 +76,42 @@ static class Win32
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int val, int size);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
-    // Win10 1809+ / Win11 深色标题栏
-    public static void EnableDarkTitleBar(IntPtr hwnd)
+    const int DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2;
+    const int DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35;
+
+    static int ColorRef(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
+
+    // Win11 原生硬件圆角（DWM 合成，非 Region 裁剪，边缘抗锯齿且带系统阴影）；
+    // Win10 及以下返回 false，调用方保留自绘 1px 边框兜底。
+    public static bool TryRoundCorners(IntPtr hwnd)
     {
-        int on = 1;
-        if (DwmSetWindowAttribute(hwnd, 20, ref on, 4) != 0)
-            DwmSetWindowAttribute(hwnd, 19, ref on, 4);
+        try
+        {
+            int pref = DWMWCP_ROUND;
+            if (DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, 4) != 0) return false;
+            int border = ColorRef(Theme.Border);
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref border, 4);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // 对话框窗口外观：Win11 圆角 + 标题栏染成窗体底色，与浅色内容区连成一体
+    public static void ApplyWindowChrome(IntPtr hwnd)
+    {
+        if (!TryRoundCorners(hwnd)) return;
+        int caption = ColorRef(Theme.Bg);
+        try { DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref caption, 4); } catch { }
     }
 
     [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
     static extern int SetWindowTheme(IntPtr hWnd, string subAppName, string subIdList);
 
-    // 深色滚动条：系统滚动条默认浅灰，出现在深色面板/列表里非常跳。
-    // Win10 1809+ 可用 DarkMode_Explorer 主题；旧系统调用失败时保持系统默认外观。
-    public static void EnableDarkScrollbars(IntPtr hwnd)
+    // 原生滚动条/列表跟随 Explorer 浅色主题（Win11 下为细圆角样式）
+    public static void ApplyScrollbarTheme(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return;
-        try { SetWindowTheme(hwnd, "DarkMode_Explorer", null); } catch { }
+        try { SetWindowTheme(hwnd, "Explorer", null); } catch { }
     }
 
     const int DWMWA_CLOAKED = 14;

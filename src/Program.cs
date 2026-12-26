@@ -15,7 +15,7 @@ namespace quickHide
 {
 static class Program
 {
-    public const string Version = "0.1.70";
+    public const string Version = "0.1.75";
     internal const string SingleInstanceMutexName = @"Local\quickHide_SingleInstance";
     internal const string ShowHomeEventName = @"Local\quickHide_ShowHome";
     internal static EventWaitHandle ShowHomeEvent;

@@ -34,7 +34,8 @@ public class Config
     public bool RemindOnRebind = true; // 热键换绑成功后弹窗提醒（关闭则在热键框后显示“设置完成”）
     public bool MemMonitor = true; // 内存监听：定时读取占用（数字图标、自动清理都依赖它）
     public bool HideMemTray = false; // 隐藏任务栏的内存数字图标
-    public bool AutoCleanMem = false; // 内存占用超过阈值时自动清理
+    public string MemoryGames = "dnf,dnfc"; // 仅精确进程名，独立于窗口隐藏名单
+    public bool AutoCleanMem = false; // 高负载时仅整理已隐藏游戏
     public int AutoCleanMemPercent = 85; // 自动清理阈值（50-95%）
     public DateTime MTime; // 配置文件最后修改时间（自动重载检测用）
     public string Path;
@@ -90,6 +91,7 @@ public class Config
                     else if (key == "remindonrebind" || key == "remidonrebind") c.RemindOnRebind = val != "0";
                     else if (key == "memmonitor") c.MemMonitor = val != "0";
                     else if (key == "hidememtray") c.HideMemTray = val != "0";
+                    else if (key == "memorygames") c.MemoryGames = val;
                     else if (key == "autocleanmem") c.AutoCleanMem = val != "0";
                     else if (key == "autocleanmempercent") int.TryParse(val, out c.AutoCleanMemPercent);
                     break;
@@ -189,7 +191,8 @@ public class Config
             "MemMonitor=" + (c.MemMonitor ? "1" : "0") + "\r\n" +
 "# 隐藏任务栏的内存数字图标（1=隐藏 0=显示）\r\n" +
             "HideMemTray=" + (c.HideMemTray ? "1" : "0") + "\r\n" +
-"# 内存占用超过 AutoCleanMemPercent% 时自动清理内存（1=是 0=否）\r\n" +
+"MemoryGames=" + c.MemoryGames + "\r\n" +
+"# 自动整理仅针对持续隐藏的指定游戏，不执行全局清理\r\n" +
             "AutoCleanMem=" + (c.AutoCleanMem ? "1" : "0") + "\r\n" +
             "AutoCleanMemPercent=" + c.AutoCleanMemPercent + "\r\n";
         var scaleLines = new StringBuilder();

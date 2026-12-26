@@ -28,7 +28,13 @@ public class TrayContext : ApplicationContext
     int lastMemTrayKey = -1;
     readonly System.Windows.Forms.Timer watcher;
     readonly System.Windows.Forms.Timer memTimer;
-    DateTime lastAutoClean = DateTime.MinValue;
+    readonly AutoCleanPolicy autoClean = new AutoCleanPolicy();
+    GameMemoryMonitor games = new GameMemoryMonitor();
+    internal string GameSummary, GameDetails;
+    volatile int memoryVersion;
+    bool sampling;
+    TimeSpan nextSample;
+    readonly Stopwatch memoryClock = Stopwatch.StartNew();
     ToolStripMenuItem miHide, miShow, miAutorun;
     HomeForm home;
     volatile bool exiting;
@@ -107,8 +113,8 @@ public class TrayContext : ApplicationContext
             ContextMenuStrip = menu,
         };
         memTray.Icon = Theme.AppIcon;
-        memTray.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) CleanMemory(false); };
-        memTray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Middle) CleanMemory(false); };
+        memTray.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) CleanMemory(); };
+        memTray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Middle) CleanMemory(); };
         PromoteTrayIconsAsync();
 
         engine.StateChanged += UpdateMenuState;
@@ -142,7 +148,7 @@ public class TrayContext : ApplicationContext
         watcher.Start();
 
         memTimer = new System.Windows.Forms.Timer { Interval = 3000 };
-        memTimer.Tick += (s, e) => OnMemoryTick();
+        memTimer.Tick += (s, e) => RefreshMemory(true);
         ApplyMemorySettings();
 
         StartUpdateCheck();
@@ -157,28 +163,63 @@ public class TrayContext : ApplicationContext
     void ApplyMemorySettings()
     {
         if (exiting) return;
+        memoryVersion++;
+        if (!cfg.MemMonitor)
+        {
+            games = new GameMemoryMonitor();
+            GameSummary = GameDetails = null;
+        }
         memTimer.Enabled = cfg.MemMonitor;
-        if (cfg.MemMonitor) OnMemoryTick();
+        autoClean.ResetSamples();
+        if (cfg.MemMonitor) RefreshMemory(false);
         else if (home != null && !home.IsDisposed) home.UpdateMemory(-1);
         memTray.Visible = cfg.MemMonitor && !cfg.HideMemTray;
     }
 
-    void OnMemoryTick()
+    // 启动、重载配置只更新显示，不参与自动清理判断。
+    void RefreshMemory(bool timerTick, bool manualGame = false)
     {
         int load; ulong avail;
-        if (exiting || !cfg.MemMonitor || !MemoryCleaner.TryGetUsage(out load, out avail)) return;
-        UpdateMemTray(load, avail);
-        if (home != null && !home.IsDisposed && home.Visible) home.UpdateMemory(load);
-        // 冷却 2 分钟：清完后系统会把常用页读回来，频繁清理只会反复抖动
-        if (cfg.AutoCleanMem && load >= cfg.AutoCleanMemPercent && (DateTime.UtcNow - lastAutoClean).TotalMinutes >= 2)
+        if (exiting || !cfg.MemMonitor || !MemoryCleaner.TryGetUsage(out load, out avail))
         {
-            lastAutoClean = DateTime.UtcNow;
-            CleanMemory(true);
+            autoClean.ResetSamples();
+            return;
         }
+        if (!cfg.HideMemTray) UpdateMemTray(load, avail);
+        if (home != null && !home.IsDisposed && home.Visible) home.UpdateMemory(load);
+        if (!timerTick && !manualGame) return;
+        var now = memoryClock.Elapsed;
+        bool pressure = manualGame || (cfg.AutoCleanMem && autoClean.ShouldClean(load, cfg.AutoCleanMemPercent, now));
+        if (sampling || (!manualGame && now < nextSample))
+        {
+            if (manualGame) ShowTip("正在采样，请稍后再试", true);
+            return;
+        }
+        nextSample = now + TimeSpan.FromSeconds(6);
+        sampling = true;
+        var monitor = games;
+        var names = cfg.MemoryGames;
+        int version = memoryVersion;
+        System.Threading.Tasks.Task.Factory.StartNew(() =>
+            monitor.Sample(names, engine, pressure, () => !exiting && version == memoryVersion))
+            .ContinueWith(task => {
+                sampling = false;
+                if (task.IsFaulted) { Program.LogRun("游戏采样失败：" + task.Exception.GetBaseException().Message); return; }
+                if (exiting || version != memoryVersion) return;
+                if (monitor.Trimmed) autoClean.OnClean(memoryClock.Elapsed);
+                GameSummary = monitor.Summary;
+                GameDetails = monitor.Details;
+                if (home != null && !home.IsDisposed && home.Visible) home.UpdateMemory(load);
+                if (monitor.Warning != null) ShowWarn(monitor.Warning);
+                else if (manualGame) ShowTip(monitor.Trimmed ? "已整理一个隐藏游戏的工作集" : "未整理：请检查游戏名单、隐藏时长、工作集大小、冷却或访问权限", true);
+            }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    internal void CleanMemory(bool auto)
+    internal void CleanMemory()
     {
+        // 只有用户明确触发时才执行全局深度清理。
+        memoryVersion++;
+        autoClean.OnClean(memoryClock.Elapsed);
         ThreadPool.QueueUserWorkItem(_ =>
         {
             long freed = MemoryCleaner.Clean();
@@ -187,7 +228,7 @@ public class TrayContext : ApplicationContext
             MemoryCleaner.TryGetUsage(out load, out avail);
             string msg = freed == -2
                 ? "内存清理失败：需要以管理员身份运行"
-                : string.Format("{0}已释放 {1} MB 内存，当前占用 {2}%", auto ? "自动清理：" : "", freed / (1024 * 1024), load);
+                : string.Format("全局清理后可用内存增加 {0} MB，当前占用 {1}%", freed / (1024 * 1024), load);
             Program.LogRun(msg);
             try
             {
@@ -196,11 +237,10 @@ public class TrayContext : ApplicationContext
                     if (exiting) return;
                     if (cfg.MemMonitor)
                     {
-                        UpdateMemTray(load, avail);
+                        if (!cfg.HideMemTray) UpdateMemTray(load, avail);
                         if (home != null && !home.IsDisposed) home.UpdateMemory(load);
                     }
                     if (freed == -2) ShowWarn(msg);
-                    else if (auto) ShowActionTip(msg);
                     else ShowTip(msg, false);
                 });
             }
@@ -224,7 +264,7 @@ public class TrayContext : ApplicationContext
             lastMemTrayKey = key;
             if (prev != null) prev.Dispose();
         }
-        string tip = string.Format("quickHide 内存 {0}%（可用 {1:0.0} GB）\n双击或中键立即清理",
+        string tip = string.Format("quickHide 内存 {0}%（可用 {1:0.0} GB）\n双击或中键执行全局清理",
             load, avail / (1024.0 * 1024 * 1024));
         if (tip.Length >= 63) tip = tip.Substring(0, 62);
         if (memTray.Text != tip) memTray.Text = tip;
@@ -373,7 +413,11 @@ public class TrayContext : ApplicationContext
         miHide = AddMenuItem(menu, "一键隐藏 (&H)", (s, e) => DoHide());
         miShow = AddMenuItem(menu, "一键还原 (&S)", (s, e) => DoShow());
         miShow.Enabled = engine.HasActiveSession;
-        AddMenuItem(menu, "清理内存 (&C)", (s, e) => CleanMemory(false));
+        AddMenuItem(menu, "定向整理隐藏游戏", (s, e) => {
+            if (cfg.MemMonitor) RefreshMemory(false, true);
+            else ShowTip("请先开启内存监听", true);
+        });
+        AddMenuItem(menu, "全局深度清理内存 (&C)", (s, e) => CleanMemory());
         AddMenuItem(menu, "-", null);
         miAutorun = AddMenuItem(menu, "开机自启", AutorunToggled);
         miAutorun.CheckOnClick = true;
@@ -841,6 +885,7 @@ public class TrayContext : ApplicationContext
         cfg.SuspendOnHide = newCfg.SuspendOnHide;
         cfg.ListMode = newCfg.ListMode;
         cfg.RemindOnRebind = newCfg.RemindOnRebind;
+        cfg.MemoryGames = newCfg.MemoryGames;
         cfg.AutoCleanMem = newCfg.AutoCleanMem;
         cfg.AutoCleanMemPercent = newCfg.AutoCleanMemPercent;
         cfg.MemMonitor = newCfg.MemMonitor;

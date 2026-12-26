@@ -24,6 +24,7 @@ namespace quickHide
         readonly ProcessTagsEditor processTags;
         readonly NumericUpDown numWatch;
         readonly ToggleSwitch swRestore, swAutorun, swHideTaskbar, swShowBg, swMute, swSuspend, swListMode, swRemind, swAutoClean, swMemMonitor, swHideMemTray;
+        readonly TextBox memoryGames;
         readonly ComboBox cbCleanPct;
         readonly Label lblSaved; // “已自动保存”轻提示：自动保存是隐式行为，需要可见回执
         readonly System.Windows.Forms.Timer savedTimer = new System.Windows.Forms.Timer { Interval = 1800 };
@@ -32,9 +33,10 @@ namespace quickHide
         readonly System.Windows.Forms.Timer autoSave = new System.Windows.Forms.Timer { Interval = 700 };
         // ReloadFromCfg 回填控件时抑制自动保存
         bool loading;
-        // 构造期写入的行号（TableLayoutPanel 行数按需增长）
-        int row;
-        Panel scrollPanel; // 竖向滚动容器（句柄创建后换成深色滚动条）
+        // 构造期当前分组卡片（AddSection 创建）
+        readonly TableLayoutPanel form;
+        CardTable card;
+        Panel scrollPanel; // 竖向滚动容器（原生滚动条被裁到可视区外，由 OverlayScrollBar 代替）
         ToolStripDropDown helpPopup;
 
         public SettingsPanel(TrayContext owner)
@@ -57,27 +59,32 @@ namespace quickHide
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
 
-            var scroll = new Panel
+            var scroll = new ScrollHostPanel
             {
-                Dock = DockStyle.Fill,
                 AutoScroll = true,
                 BackColor = Theme.Bg,
                 Padding = new Padding(0),
             };
             scrollPanel = scroll;
-            var form = new TableLayoutPanel
+            var scrollClip = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Margin = new Padding(0) };
+            var thinBar = new OverlayScrollBar(scrollClip, scroll, p => scroll.AutoScrollPosition = new Point(0, p));
+            scroll.ScrollMaybeChanged = thinBar.Sync;
+            form = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 2,
+                ColumnCount = 1,
                 BackColor = Theme.Bg,
-                Padding = new Padding(24, 14, 24, 10),
+                Padding = new Padding(22, 12, 22, 4),
                 Margin = new Padding(0),
             };
+            form.SuspendLayout();
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            form.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             scroll.Controls.Add(form);
+            // 内容铺满面板时面板自身几乎收不到 WM_PAINT；ScrollControlIntoView 等滚动只体现为内容位移
+            form.LocationChanged += (s, e) => thinBar.Sync();
+            form.SizeChanged += (s, e) => thinBar.Sync();
 
             // ---------- 热键 ----------
             AddSection(form, "热键", true,
@@ -89,8 +96,8 @@ namespace quickHide
                 RowCount = 1,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Theme.Bg,
-                Margin = new Padding(0, 0, 0, 2),
+                BackColor = Theme.Card,
+                Margin = new Padding(0, 8, 0, 6),
             };
             for (int i = 0; i < 3; i++) hotkeyGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
             hkHide = new HotkeyBox();
@@ -103,7 +110,6 @@ namespace quickHide
             hotkeyGrid.Controls.Add(MkHotkeyCell("还原热键", hkShow, fbShow, "一键还原：把隐藏的窗口放回原位"), 1, 0);
             hotkeyGrid.Controls.Add(MkHotkeyCell("缩放热键", hkScale, fbScale, "只缩放不隐藏，比例在进程页双击某行设置"), 2, 0);
             AddSpan(form, hotkeyGrid);
-            AddDivider(form);
 
             // ---------- 隐藏与还原 ----------
             AddSection(form, "隐藏与还原", false);
@@ -115,14 +121,12 @@ namespace quickHide
                 "隐藏时挂起进程：声音/视频停、省 CPU；还原后恢复。网游（DNF/DNFC 等）会自动跳过挂起，避免冻心跳掉线；这类游戏请用「自动静音」或仅隐藏窗口");
             swHideTaskbar = AddSwitchRow(form, "缩放时隐藏任务栏按钮",
                 "窗口缩放的同时隐藏它的任务栏按钮，还原时恢复");
-            AddDivider(form);
 
             // ---------- 默认勾选进程 ----------
             AddSection(form, "默认勾选进程", false,
                 "手动输入：填写进程名中的关键词，如 DNF；进程名包含关键词即匹配，软件尚未运行也可添加。\n\n从运行进程选择：先启动目标软件，再在下拉列表选择并点击添加；按完整进程名匹配。找不到时点击刷新。\n\n两种规则可以同时保留，均不区分大小写，.exe 后缀可省略。手动输入支持逗号或分号分隔；点击标签上的 × 移除。\n\n进程模式下自动勾选，重启后仍保留；按隐藏热键执行隐藏。主列表手动取消的匹配项会显示为“不勾选”标签，移除该标签即可恢复规则匹配。");
             processTags = new ProcessTagsEditor { Dock = DockStyle.Fill };
             AddSpan(form, processTags);
-            AddDivider(form);
 
             // ---------- 列表 ----------
             AddSection(form, "列表", false);
@@ -132,7 +136,6 @@ namespace quickHide
                 "列表同时显示没有可见窗口的后台/托盘程序（默认只显示有窗口的软件）");
             swRemind = AddSwitchRow(form, "操作成功后弹窗提醒",
                 "开启：隐藏/还原/缩放/热键换绑成功后在屏幕右下角弹出提示（默认）。关闭：以上提示全部不再弹出，仅换绑时在热键框后短暂显示“设置完成”");
-            AddDivider(form);
 
             // ---------- 内存清理 ----------
             AddSection(form, "内存清理", false,
@@ -141,8 +144,10 @@ namespace quickHide
                 "每 3 秒读取一次物理内存占用，用于任务栏数字图标、主页底部百分比和自动清理。关闭后以上功能停止，仍可从托盘菜单手动清理");
             swHideMemTray = AddSwitchRow(form, "隐藏任务栏内存数字图标",
                 "开启后不在任务栏显示内存百分比数字图标（内存监听和自动清理照常工作）");
-            swAutoClean = AddSwitchRow(form, "内存占用过高时自动清理",
-                "每 3 秒检查一次物理内存占用，超过阈值时自动清理（两次自动清理至少间隔 2 分钟）");
+            memoryGames = new TextBox { Width = 210, BackColor = Theme.Card, ForeColor = Theme.Fg, AccessibleName = "游戏进程名" };
+            AddRow(form, "游戏进程名", memoryGames, "用逗号分隔完整进程名，如 DNF.exe,DNFC.exe。独立于隐藏名单，留空不监测游戏。仅统计工作集和私有提交，不读取游戏内容。");
+            swAutoClean = AddSwitchRow(form, "高占用时仅整理隐藏游戏",
+                "连续 10 次达标、游戏已被 quickHide 隐藏至少 30 秒且工作集不小于 512 MB 才尝试整理。前台不整理，单个游戏冷却 15 分钟，收益低延长到 1 小时。不会自动全局清理。");
             cbCleanPct = new FlatComboBox
             {
                 DropDownStyle = ComboBoxStyle.DropDownList,
@@ -151,8 +156,7 @@ namespace quickHide
                 Margin = new Padding(0, 3, 0, 3),
             };
             for (int p = 50; p <= 95; p += 5) cbCleanPct.Items.Add(p + "%");
-            AddRow(form, "自动清理阈值", cbCleanPct, "物理内存占用达到该百分比时触发自动清理");
-            AddDivider(form);
+            AddRow(form, "自动清理阈值", cbCleanPct, "连续 10 次达到该百分比才触发自动清理");
 
             // ---------- 运行 ----------
             AddSection(form, "运行", false);
@@ -165,7 +169,7 @@ namespace quickHide
                 Size = new Size(184, 34),
                 Anchor = AnchorStyles.Right,
                 BackColor = Theme.Panel,
-                Padding = new Padding(1),
+                Padding = new Padding(3),
                 Margin = new Padding(0, 3, 0, 3),
             };
             watchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 32));
@@ -201,8 +205,8 @@ namespace quickHide
                 }));
             };
             numWatch.Leave += (s, e) => watchRow.Invalidate();
-            watchRow.Paint += (s, e) => ControlPaint.DrawBorder(e.Graphics, watchRow.ClientRectangle,
-                watchRow.ContainsFocus ? Theme.Accent : Theme.Border, ButtonBorderStyle.Solid);
+            watchRow.Paint += (s, e) => Theme.PaintField(e.Graphics, watchRow.ClientRectangle,
+                watchRow.Parent != null ? watchRow.Parent.BackColor : Theme.Card, Theme.Panel, watchRow.ContainsFocus);
             var watchUnit = new Label
             {
                 Text = "毫秒",
@@ -254,7 +258,7 @@ namespace quickHide
             footer.Controls.Add(footHint, 0, 0);
             footer.Controls.Add(lblSaved, 1, 0);
 
-            root.Controls.Add(scroll, 0, 0);
+            root.Controls.Add(scrollClip, 0, 0);
             root.Controls.Add(footer, 0, 1);
             Controls.Add(root);
 
@@ -262,16 +266,13 @@ namespace quickHide
             processTags.ProcessesChanged += (s, e) =>
             {
                 if (loading) return;
-                owner.cfg.Processes = processTags.Processes;
-                owner.cfg.ProcessKeywords = processTags.ProcessKeywords;
-                owner.cfg.ProcessExclusions = processTags.ProcessExclusions;
-                owner.cfg.ProcessInputMode = processTags.InputMode;
+                ReadProcessRules();
                 QueueAutoSave();
                 if (ModeChanged != null) ModeChanged();
             };
             VisibleChanged += (s, e) =>
             {
-                if (Visible) processTags.SetProcesses(owner.cfg.Processes, owner.cfg.ProcessKeywords, owner.cfg.ProcessExclusions, owner.cfg.ProcessInputMode);
+                if (Visible) ShowProcessRules();
             };
             swRestore.CheckedChanged += (s, e) => QueueAutoSave();
             swAutorun.CheckedChanged += (s, e) => QueueAutoSave();
@@ -310,6 +311,7 @@ namespace quickHide
             swRemind.CheckedChanged += (s, e) => QueueAutoSave();
             swMemMonitor.CheckedChanged += (s, e) => { SyncMemoryControls(); QueueAutoSave(); };
             swHideMemTray.CheckedChanged += (s, e) => QueueAutoSave();
+            memoryGames.TextChanged += (s, e) => QueueAutoSave();
             swAutoClean.CheckedChanged += (s, e) => QueueAutoSave();
             cbCleanPct.SelectedIndexChanged += (s, e) => QueueAutoSave();
             numWatch.ValueChanged += (s, e) => QueueAutoSave();
@@ -331,41 +333,67 @@ namespace quickHide
             Application.AddMessageFilter(this); // 录入热键时全局监听“点击了框外”
 
             ReloadFromCfg();
+            FinishCard();
+            form.ResumeLayout(false);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            // 父窗体从托盘恢复也会触发；批量处理子控件显隐，避免逐个重算整张表。
+            if (form == null) { base.OnVisibleChanged(e); return; }
+            form.SuspendLayout();
+            try { base.OnVisibleChanged(e); }
+            finally { form.ResumeLayout(Visible); }
+        }
+
+        void FinishCard()
+        {
+            if (card == null) return;
+            card.ResumeLayout(false);
+            card = null;
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            if (scrollPanel != null) Win32.EnableDarkScrollbars(scrollPanel.Handle);
+            if (scrollPanel != null) Win32.ApplyScrollbarTheme(scrollPanel.Handle);
         }
 
         // ---------- 布局小工具 ----------
 
-        void EnsureRow(TableLayoutPanel form)
+        static int NextRow(TableLayoutPanel t)
         {
-            while (form.RowCount <= row)
-            {
-                form.RowCount = row + 1;
-                form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            }
+            int r = t.RowCount;
+            t.RowCount = r + 1;
+            t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            return r;
         }
+
+        // 行写入当前分组卡片（AddSection 之前写入外层表单）
+        TableLayoutPanel Target(TableLayoutPanel form) { return card ?? form; }
 
         void AddSpan(TableLayoutPanel form, Control c)
         {
-            EnsureRow(form);
-            form.Controls.Add(c, 0, row);
-            form.SetColumnSpan(c, form.ColumnCount);
-            row++;
+            var t = Target(form);
+            int r = NextRow(t);
+            t.Controls.Add(c, 0, r);
+            t.SetColumnSpan(c, t.ColumnCount);
         }
 
-        // 分组标题（首块不留顶部间距）
+        // 分组：卡片外的小号标题 + 一张磨砂卡片，之后的行都写进这张卡片
         void AddSection(TableLayoutPanel form, string title, bool first, string tip = null)
         {
+            FinishCard();
             var head = Theme.MakeSectionLabel(title);
             head.Margin = new Padding(0);
             var caption = WithHelp(head, tip);
-            caption.Margin = new Padding(2, first ? 2 : 4, 0, 8);
-            AddSpan(form, caption);
+            caption.Margin = new Padding(14, first ? 4 : 0, 0, 6);
+            form.Controls.Add(caption, 0, NextRow(form));
+            card = new CardTable { Dock = DockStyle.Fill, ColumnCount = 2 };
+            card.SuspendLayout();
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            form.Controls.Add(card, 0, NextRow(form));
         }
 
         Control WithHelp(Label label, string tip)
@@ -388,7 +416,7 @@ namespace quickHide
                 AutoSize = false,
                 Size = new Size(18, 18),
                 FlatStyle = FlatStyle.Flat,
-                BackColor = Theme.Bg,
+                BackColor = Color.Transparent,
                 ForeColor = Theme.FgDim,
                 Font = Theme.FontSmall,
                 Cursor = Cursors.Hand,
@@ -426,18 +454,29 @@ namespace quickHide
             }
         }
 
+        // 普通说明不是菜单，不绘制 ToolStrip 默认的矩形边框。
+        sealed class HelpRenderer : ToolStripRenderer { }
+
         void ShowHelp(Control anchor, string text)
         {
             if (helpPopup != null) helpPopup.Dispose();
+            helpPopup = CreateHelpPopup(text);
+            helpPopup.Show(anchor, new Point(0, anchor.Height + 6));
+        }
+
+        static ToolStripDropDown CreateHelpPopup(string text)
+        {
+            var surface = Color.FromArgb(49, 51, 59);
+            int line = Theme.FontBody.Height;
             var content = new Label
             {
                 Text = text,
                 AutoSize = true,
-                MaximumSize = new Size(340, 0),
-                Padding = new Padding(12),
-                Margin = new Padding(0),
-                BackColor = Theme.Panel,
-                ForeColor = Theme.Fg,
+                MaximumSize = new Size(14 * line, 0),
+                Padding = Padding.Empty,
+                Margin = Padding.Empty,
+                BackColor = surface,
+                ForeColor = Color.White,
                 Font = Theme.FontBody,
                 UseMnemonic = false,
             };
@@ -447,29 +486,17 @@ namespace quickHide
                 Margin = new Padding(0),
                 Padding = new Padding(0),
             };
-            helpPopup = new ToolStripDropDown
+            var popup = new ToolStripDropDown
             {
-                AutoClose = true,
-                BackColor = Theme.Border,
-                Padding = new Padding(1),
-                Margin = new Padding(0),
+                Renderer = new HelpRenderer(),
+                BackColor = surface,
+                Padding = new Padding(line * 3 / 4, line / 2, line * 3 / 4, line / 2),
                 DropShadowEnabled = true,
             };
-            helpPopup.Items.Add(host);
-            helpPopup.Show(anchor, new Point(0, anchor.Height + 4));
-        }
-
-        // 区块之间的分隔线
-        void AddDivider(TableLayoutPanel form)
-        {
-            var line = new Panel
-            {
-                Height = 1,
-                Dock = DockStyle.Top,
-                BackColor = Theme.Border,
-                Margin = new Padding(2, 10, 2, 12),
-            };
-            AddSpan(form, line);
+            popup.SizeChanged += (s, e) => Theme.RoundTip((Control)s);
+            popup.Items.Add(host);
+            Theme.RoundTip(popup);
+            return popup;
         }
 
         // 一行：设置名称与按需查看的说明，右侧控件对齐。
@@ -483,12 +510,12 @@ namespace quickHide
                 Margin = new Padding(0),
             };
             var caption = WithHelp(lbl, tip);
-            caption.Margin = new Padding(2, 8, 14, 8);
+            caption.Margin = new Padding(0, 11, 14, 11);
             right.Anchor = AnchorStyles.Right;
-            EnsureRow(form);
-            form.Controls.Add(caption, 0, row);
-            form.Controls.Add(right, 1, row);
-            row++;
+            var t = Target(form);
+            int r = NextRow(t);
+            t.Controls.Add(caption, 0, r);
+            t.Controls.Add(right, 1, r);
         }
 
         Button MakeStepButton(string text, string accessibleName)
@@ -524,7 +551,7 @@ namespace quickHide
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Dock = DockStyle.Fill,
-                BackColor = Theme.Bg,
+                BackColor = Theme.Card,
                 Margin = new Padding(0, 0, 12, 0),
             };
             col.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -546,13 +573,28 @@ namespace quickHide
                 WrapContents = false,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Theme.Bg,
+                BackColor = Theme.Card,
                 Margin = new Padding(0),
             };
-            box.Width = 140;
-            box.Margin = new Padding(0, 0, 8, 0);
-            feedback.Margin = new Padding(0, 5, 0, 0);
-            line.Controls.Add(box);
+            // 圆角输入框外壳：TextBox 本身画不了圆角，去掉原生边框后嵌进自绘外壳
+            var field = new Panel
+            {
+                Size = new Size(140, 34),
+                Padding = new Padding(8, 8, 8, 4),
+                Margin = new Padding(0, 0, 8, 0),
+                BackColor = Theme.Card,
+            };
+            box.BorderStyle = BorderStyle.None;
+            box.Dock = DockStyle.Fill;
+            box.Margin = new Padding(0);
+            field.Controls.Add(box);
+            field.Paint += (s, e) => Theme.PaintField(e.Graphics, field.ClientRectangle, Theme.Card, box.BackColor, box.Focused);
+            box.BackColorChanged += (s, e) => field.Invalidate();
+            box.GotFocus += (s, e) => field.Invalidate();
+            box.LostFocus += (s, e) => field.Invalidate();
+            field.Click += (s, e) => box.Focus();
+            feedback.Margin = new Padding(0, 9, 0, 0);
+            line.Controls.Add(field);
             line.Controls.Add(feedback);
             col.Controls.Add(caption, 0, 0);
             col.Controls.Add(line, 0, 1);
@@ -719,7 +761,22 @@ namespace quickHide
         void SyncMemoryControls()
         {
             bool on = swMemMonitor.Checked;
-            swHideMemTray.Enabled = swAutoClean.Enabled = cbCleanPct.Enabled = on;
+            memoryGames.Enabled = swHideMemTray.Enabled = swAutoClean.Enabled = cbCleanPct.Enabled = on;
+        }
+
+        void ShowProcessRules()
+        {
+            var cfg = owner.cfg;
+            processTags.SetProcesses(cfg.Processes, cfg.ProcessKeywords, cfg.ProcessExclusions, cfg.ProcessInputMode);
+        }
+
+        void ReadProcessRules()
+        {
+            var cfg = owner.cfg;
+            cfg.Processes = processTags.Processes;
+            cfg.ProcessKeywords = processTags.ProcessKeywords;
+            cfg.ProcessExclusions = processTags.ProcessExclusions;
+            cfg.ProcessInputMode = processTags.InputMode;
         }
 
         public void ReloadFromCfg()
@@ -727,7 +784,7 @@ namespace quickHide
             loading = true;
             try
             {
-                processTags.SetProcesses(owner.cfg.Processes, owner.cfg.ProcessKeywords, owner.cfg.ProcessExclusions, owner.cfg.ProcessInputMode);
+                ShowProcessRules();
                 hkHide.Combo = owner.cfg.HideHotkey;
                 hkShow.Combo = owner.cfg.ShowHotkey;
                 hkScale.Combo = owner.cfg.ScaleHotkey;
@@ -742,6 +799,7 @@ namespace quickHide
                 swRemind.Checked = owner.cfg.RemindOnRebind;
                 swMemMonitor.Checked = owner.cfg.MemMonitor;
                 swHideMemTray.Checked = owner.cfg.HideMemTray;
+                if (memoryGames.Text != owner.cfg.MemoryGames) memoryGames.Text = owner.cfg.MemoryGames;
                 swAutoClean.Checked = owner.cfg.AutoCleanMem;
                 cbCleanPct.SelectedIndex = (owner.cfg.AutoCleanMemPercent / 5 * 5 - 50) / 5;
                 SyncMemoryControls();
@@ -766,10 +824,7 @@ namespace quickHide
         public void WriteToCfg()
         {
             // 落盘前从标签编辑器再同步一遍，避免只改开关时沿用被列表刷新误清空的内存清单
-            owner.cfg.Processes = processTags.Processes;
-            owner.cfg.ProcessKeywords = processTags.ProcessKeywords;
-            owner.cfg.ProcessExclusions = processTags.ProcessExclusions;
-            owner.cfg.ProcessInputMode = processTags.InputMode;
+            ReadProcessRules();
             owner.cfg.HideHotkey = hkHide.Combo;
             owner.cfg.ShowHotkey = hkShow.Combo;
             owner.cfg.ScaleHotkey = hkScale.Combo;
@@ -784,6 +839,7 @@ namespace quickHide
             owner.cfg.RemindOnRebind = swRemind.Checked;
             owner.cfg.MemMonitor = swMemMonitor.Checked;
             owner.cfg.HideMemTray = swHideMemTray.Checked;
+            owner.cfg.MemoryGames = memoryGames.Text.Trim();
             owner.cfg.AutoCleanMem = swAutoClean.Checked;
             if (cbCleanPct.SelectedIndex >= 0) owner.cfg.AutoCleanMemPercent = 50 + cbCleanPct.SelectedIndex * 5;
             if (swAutorun.Checked != TrayContext.AutorunEnabled() &&
